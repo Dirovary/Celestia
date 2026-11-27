@@ -1,0 +1,219 @@
+"""Celestia · точка входа.
+
+Один event loop: юзербот + инлайн-бот + Dashboard + heartbeat.
+Порядок останова: dashboard → helper → loader → client → db.
+Уведомление о запуске в «Избранное» НЕ отправляется — только консоль.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import signal
+import sys
+import time
+from pathlib import Path
+
+from pyrogram import Client, enums
+
+from core import APP_NAME, __version__
+from core.bot_setup import ensure_helper_token
+from core.config import Config
+from core.database import Database
+from core.inline_bot import InlineBot
+from core.loader import ModuleLoader
+from core.logs import console_line, log_event, setup_logging
+from core.web import Dashboard
+
+HEARTBEAT_INTERVAL = 300.0
+
+
+class Runtime:
+    """Общее состояние процесса: событие мягкого останова для .stop / Ctrl+C."""
+
+    def __init__(self) -> None:
+        self.stop_event: asyncio.Event = asyncio.Event()
+        self.started_at: float = time.time()
+        self.reason: str = "сигнал завершения"
+
+    def request_stop(self, reason: str = "команда .stop") -> None:
+        if not self.stop_event.is_set():
+            self.reason = reason
+            self.stop_event.set()
+
+
+def _install_signal_handlers(runtime: Runtime) -> None:
+    """Сигналы через getattr — на Termux/Windows часть сигналов отсутствует."""
+    loop = asyncio.get_running_loop()
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.add_signal_handler(sig, runtime.request_stop, f"сигнал {name}")
+
+
+async def _heartbeat(client: Client, db: Database, runtime: Runtime) -> None:
+    """Фоновый пульс ядра: пишет отметку в БД раз в 5 минут."""
+    while not runtime.stop_event.is_set():
+        try:
+            await db.set_setting("core.heartbeat", str(time.time()))
+        except Exception as exc:  # noqa: BLE001 — пульс не должен ронять ядро
+            log_event("WARNING", f"Heartbeat: {exc}", source="core")
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(runtime.stop_event.wait(), timeout=HEARTBEAT_INTERVAL)
+
+
+async def _start_client(client: Client) -> None:
+    await client.start()
+
+
+async def run() -> None:
+    cfg = Config.load()
+    cfg.ensure_dirs()
+
+    db = Database(cfg.DB_PATH)
+    await db.open()
+
+    setup_logging(db)
+
+    runtime = Runtime()
+    _install_signal_handlers(runtime)
+
+    client = Client(
+        "celestia",
+        api_id=cfg.API_ID,
+        api_hash=cfg.API_HASH,
+        session_string=cfg.SESSION_STRING or None,
+        workdir=str(cfg.DATA_DIR),
+        parse_mode=enums.ParseMode.DISABLED,        # HTML задаём точечно в ui
+        sleep_threshold=30,
+    )
+
+    loader: ModuleLoader | None = None
+    dashboard: Dashboard | None = None
+    helper: InlineBot | None = None
+    heartbeat_task: asyncio.Task | None = None
+    dashboard_task: asyncio.Task | None = None
+
+    try:
+        await _start_client(client)
+        me = await client.get_me()
+        await db.set_setting("owner_id", str(me.id))
+
+        prefix = await db.get_prefix()
+
+        loader = ModuleLoader(client=client, db=db, config=cfg)
+        client.celestia_loader = loader          # доступ модулям к загрузчику
+        client.celestia_runtime = runtime        # доступ модулям к событию останова
+        client.celestia_helper = None
+
+        loaded = await loader.load_all()
+
+        # --- помощник: токен из .env → БД → авторегистрация у @BotFather ---
+        bot_token, bot_username, freshly_created = await ensure_helper_token(
+            client=client, db=db, config=cfg
+        )
+
+        if bot_token:
+            helper = InlineBot(
+                db=db,
+                loader=loader,
+                config=cfg,
+                bot_token=bot_token,
+                owner_id=me.id,
+                started_at=runtime.started_at,
+            )
+            await helper.start()
+            client.celestia_helper = helper
+        else:
+            helper = None
+
+        # --- Dashboard (только локаль) ---
+        dashboard = Dashboard(
+            db=db,
+            loader=loader,
+            user_client=client,
+            started_at=runtime.started_at,
+            host=cfg.WEB_HOST,
+            port=cfg.WEB_PORT,
+        )
+
+        if helper is not None:
+            helper.dashboard = dashboard
+        dashboard_task = asyncio.create_task(dashboard.serve(), name="celestia-dashboard")
+
+        heartbeat_task = asyncio.create_task(
+            _heartbeat(client, db, runtime), name="celestia-heartbeat"
+        )
+
+        # --- компактный вывод о запуске ---
+        account = (
+            f"@{me.username}" if me.username else (me.first_name or str(me.id))
+        )
+        modules_line = ", ".join(sorted(r.name for r in loaded)) or "—"
+        helper_line = f"@{helper.username}" if helper is not None else "отключён"
+
+        log_event("INFO", f"{APP_NAME} v{__version__} · ядро запущено", source="core")
+        log_event("INFO", f"Аккаунт: {account} (id {me.id})", source="core")
+        log_event("INFO", f"Помощник: {helper_line}", source="core")
+        log_event("INFO", f"Dashboard: http://{cfg.WEB_HOST}:{cfg.WEB_PORT}", source="core")
+        log_event("INFO", f"Префикс: {prefix} · Модули: {modules_line}", source="core")
+        
+
+        # --- единственный /start созданному боту ---
+        if helper is not None and freshly_created:
+            with contextlib.suppress(Exception):
+                await client.send_message(helper.username, "/start")
+                log_event("INFO", f"Отправлен /start @{helper.username}", source="core")
+
+        await runtime.stop_event.wait()
+
+    except KeyboardInterrupt:
+        runtime.request_stop("KeyboardInterrupt")
+    except Exception as exc:  # noqa: BLE001
+        log_event("ERROR", f"Фатальная ошибка запуска: {exc}", source="core")
+        raise
+    finally:
+        # Обратный порядок останова, каждый шаг изолирован.
+        for task in (heartbeat_task,):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+        if dashboard is not None:
+            with contextlib.suppress(Exception):
+                await dashboard.shutdown()
+        if dashboard_task is not None:
+            dashboard_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await dashboard_task
+
+        if helper is not None:
+            with contextlib.suppress(Exception):
+                await helper.stop()
+
+        if loader is not None:
+            with contextlib.suppress(Exception):
+                await loader.unload_all()
+
+        with contextlib.suppress(Exception):
+            await client.stop()
+
+        with contextlib.suppress(Exception):
+            await db.close()
+
+        console_line(f"{APP_NAME} остановлена ({runtime.reason}).")
+
+
+def main() -> None:
+  try:
+    asyncio.run(run())
+  except KeyboardInterrupt:
+    pass
+
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,29 @@
+# Секреты и сессии (НИКОГДА не коммитить!)
+.env
+*.session
+*.session-journal
+tdata/
+temp_telethon*
+
+# База данных и локальные файлы
+data/*.db
+data/*.db-wal
+data/*.db-shm
+*.log
+
+# Виртуальное окружение и кэш Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Системные и IDE файлы
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Локальная документация и контекст для нейросетей
+PROJECT_CONTEXT.md
+MODULES_GUIDE.md

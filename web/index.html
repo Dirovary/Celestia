@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>✦ Celestia Dashboard</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+<style>
+  :root { color-scheme: dark; }
+  body { background:#06070A; }
+  .panel { background:#0D101B; border:1px solid rgba(99,102,241,.25); border-radius:14px; }
+  .neon-text { color:#818cf8; }
+  .bar-track { background:rgba(255,255,255,.06); border-radius:99px; height:6px; overflow:hidden; }
+  .bar-fill { height:100%; border-radius:99px; background:#6366f1; transition:width .6s ease; }
+  .term { background:#04050a; font-family:ui-monospace,Consolas,monospace; font-size:12px; line-height:1.7; }
+  .lv-INFO{color:#34d399}.lv-WARNING{color:#facc15}.lv-ERROR,.lv-CRITICAL{color:#f87171}
+  .toggle { width:40px;height:22px;border-radius:99px;background:rgba(255,255,255,.12);position:relative;cursor:pointer;transition:background .2s; flex:none;}
+  .toggle::after { content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:99px;background:#94a3b8;transition:left .2s,background .2s; }
+  .toggle.on { background:rgba(99,102,241,.55); }
+  .toggle.on::after { left:21px;background:#e0e7ff; }
+  .toggle.locked { opacity:.4;cursor:not-allowed; }
+  ::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-thumb{background:rgba(99,102,241,.3);border-radius:8px}
+</style>
+</head>
+<body class="text-slate-200 min-h-screen">
+<div class="max-w-6xl mx-auto px-4 py-6 space-y-4">
+
+  <!-- Шапка -->
+  <header class="panel px-5 py-4 flex flex-wrap items-center gap-x-6 gap-y-3">
+    <div class="flex items-center gap-2 mr-auto">
+      <span class="neon-text text-xl">✦</span>
+      <div>
+        <div class="font-semibold tracking-wide">CELESTIA <span class="neon-text">OS</span></div>
+        <div class="text-xs text-slate-500">owner: <span id="ownerId" class="font-mono">—</span> · v<span id="version">—</span></div>
+      </div>
+    </div>
+    <div class="flex items-center gap-2 text-sm">
+      <span id="connDot" class="w-2.5 h-2.5 rounded-full bg-red-400 inline-block"></span>
+      <span id="connText" class="text-slate-400">Offline</span>
+    </div>
+    <div class="text-sm"><span class="text-slate-500">Пинг</span> <span id="ping" class="font-mono neon-text">—</span></div>
+    <div class="text-sm"><span class="text-slate-500">Аптайм</span> <span id="uptime" class="font-mono">—</span></div>
+    <div class="w-36">
+      <div class="flex justify-between text-xs text-slate-500"><span>RAM</span><span id="ramText" class="font-mono">—</span></div>
+      <div class="bar-track mt-1"><div id="ramBar" class="bar-fill" style="width:0%"></div></div>
+    </div>
+    <div class="w-36">
+      <div class="flex justify-between text-xs text-slate-500"><span>CPU</span><span id="cpuText" class="font-mono">—</span></div>
+      <div class="bar-track mt-1"><div id="cpuBar" class="bar-fill" style="width:0%"></div></div>
+    </div>
+  </header>
+
+  <!-- Префикс -->
+  <section class="panel px-5 py-4 flex flex-wrap items-center gap-3">
+    <i data-lucide="terminal" class="w-4 h-4 neon-text"></i>
+    <span class="text-sm text-slate-400">Префикс команд</span>
+    <input id="prefixInput" maxlength="3" class="bg-black/40 border border-indigo-500/25 rounded-lg px-3 py-1.5 w-20 text-center font-mono focus:outline-none focus:border-indigo-400" value=".">
+    <button id="prefixSave" class="text-sm px-3 py-1.5 rounded-lg bg-indigo-500/20 border border-indigo-500/40 hover:bg-indigo-500/30">Сохранить</button>
+    <div class="flex gap-1.5" id="quickPrefixes"></div>
+    <span id="prefixHint" class="text-xs text-emerald-400 opacity-0 transition-opacity">сохранено ⊹</span>
+  </section>
+
+  <!-- Модули -->
+  <section>
+    <h2 class="text-sm text-slate-400 mb-2 flex items-center gap-2"><i data-lucide="boxes" class="w-4 h-4 neon-text"></i>Модули <span id="modCount" class="text-slate-600"></span></h2>
+    <div id="modulesGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"></div>
+  </section>
+
+  <!-- Live Console -->
+  <section class="panel overflow-hidden">
+    <div class="px-5 py-3 flex items-center gap-3 border-b border-indigo-500/15">
+      <i data-lucide="activity" class="w-4 h-4 neon-text"></i>
+      <span class="text-sm text-slate-400 mr-auto">Live Console</span>
+      <select id="logFilter" class="bg-black/40 border border-indigo-500/25 rounded-lg px-2 py-1 text-xs focus:outline-none">
+        <option value="ALL">Все уровни</option><option>INFO</option><option>WARNING</option><option>ERROR</option>
+      </select>
+      <label class="text-xs text-slate-500 flex items-center gap-1.5 cursor-pointer"><input id="autoScroll" type="checkbox" checked class="accent-indigo-500">автопрокрутка</label>
+      <button id="clearLogs" class="text-xs text-slate-500 hover:text-slate-300">очистить</button>
+    </div>
+    <div id="console" class="term h-72 overflow-y-auto px-5 py-3"></div>
+  </section>
+
+  <footer class="text-center text-xs text-slate-600 pb-4">⊹ Celestia Dashboard · локально на 127.0.0.1:8080 · синхронизировано с Telegram</footer>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const state = { logs: [], filter: "ALL", ws: null, retry: 0 };
+const MAX_LOGS = 400;
+
+function esc(s){ const d=document.createElement("div"); d.textContent=String(s); return d.innerHTML; }
+function fmtTime(ts){ return new Date(ts*1000).toLocaleTimeString("ru-RU",{hour12:false}); }
+
+function setMetrics(m){
+  if(m.uptime!==undefined) $("uptime").textContent=m.uptime;
+  if(m.ping_ms!==undefined) $("ping").textContent=m.ping_ms==null?"—":m.ping_ms.toFixed(0)+" ms";
+  if(m.ram_percent!==undefined){
+    $("ramBar").style.width=Math.min(100,m.ram_percent)+"%";
+    $("ramText").textContent=(m.ram_used_mb?m.ram_used_mb.toFixed(0)+" MB · ":"")+m.ram_percent.toFixed(0)+"%";
+  }
+  if(m.cpu_percent!==undefined){
+    $("cpuBar").style.width=Math.min(100,m.cpu_percent)+"%";
+    $("cpuText").textContent=m.cpu_percent.toFixed(0)+"%";
+  }
+  if(m.online!==undefined) setConn(m.online);
+}
+function setConn(online){
+  $("connDot").className="w-2.5 h-2.5 rounded-full inline-block "+(online?"bg-emerald-400":"bg-red-400");
+  $("connText").textContent=online?"Online":"Offline";
+}
+
+function renderModules(mods){
+  $("modCount").textContent="· "+mods.filter(m=>m.enabled).length+"/"+mods.length+" активно";
+  $("modulesGrid").innerHTML=mods.map(m=>{
+    const cmds=m.commands.length
+      ? m.commands.map(c=>`<span class="inline-block text-[11px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/10 border border-indigo-500/20 text-indigo-300" title="${esc(c.help)}">${esc(c.cmd)}</span>`).join(" ")
+      : '<span class="text-[11px] text-slate-600">без команд</span>';
+    const kind=m.kind==="builtin"?"встроенный":"кастомный";
+    const lock=m.protected?"locked":"";
+    return `<div class="panel px-4 py-3.5">
+      <div class="flex items-center gap-3">
+        <div class="mr-auto min-w-0">
+          <div class="font-medium truncate">${esc(m.name)} ${m.protected?'<i data-lucide="shield" class="w-3 h-3 inline text-indigo-400"></i>':""}</div>
+          <div class="text-[11px] text-slate-500">${kind}${m.loaded?"":" · не загружен"}</div>
+        </div>
+        <div class="toggle ${m.enabled?"on":""} ${lock}" data-mod="${esc(m.name)}" data-locked="${m.protected}" role="switch" aria-checked="${m.enabled}"></div>
+      </div>
+      <div class="mt-2.5 flex flex-wrap gap-1">${cmds}</div>
+    </div>`;
+  }).join("");
+  lucide.createIcons();
+}
+
+function logLine(e){
+  return `<div class="log-line" data-level="${esc(e.level)}"><span class="text-slate-600">${fmtTime(e.ts)}</span> <span class="lv-${esc(e.level)} font-semibold">${esc(e.level.padEnd(7))}</span> <span class="text-slate-500">[${esc(e.source)}]</span> <span class="text-slate-300">${esc(e.message)}</span></div>`;
+}
+function renderLogs(){
+  const f=state.filter;
+  const rows=state.logs.filter(e=>f==="ALL"||e.level===f||(f==="ERROR"&&e.level==="CRITICAL"));
+  $("console").innerHTML=rows.map(logLine).join("");
+  scrollDown();
+}
+function appendLog(e){
+  state.logs.push(e);
+  if(state.logs.length>MAX_LOGS) state.logs.splice(0,state.logs.length-MAX_LOGS);
+  const f=state.filter;
+  if(f==="ALL"||e.level===f||(f==="ERROR"&&e.level==="CRITICAL")){
+    $("console").insertAdjacentHTML("beforeend",logLine(e));
+    while($("console").children.length>MAX_LOGS) $("console").firstChild.remove();
+    scrollDown();
+  }
+}
+function scrollDown(){ if($("autoScroll").checked) $("console").scrollTop=$("console").scrollHeight; }
+
+function applyState(s){
+  $("ownerId").textContent=s.owner_id??"—";
+  $("version").textContent=s.version??"—";
+  $("prefixInput").value=s.prefix;
+  setMetrics(s);
+  renderModules(s.modules);
+  state.logs=[...s.logs].reverse();
+  renderLogs();
+}
+
+async function api(path,body){
+  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
+  if(!r.ok){ const e=await r.json().catch(()=>({detail:r.statusText})); alert("⚠ "+(e.detail||"Ошибка")); return null; }
+  return r.json();
+}
+
+$("modulesGrid").addEventListener("click",ev=>{
+  const t=ev.target.closest(".toggle");
+  if(!t||t.dataset.locked==="true")return;
+  api(`/api/modules/${encodeURIComponent(t.dataset.mod)}/toggle`);
+});
+
+async function savePrefix(v){
+  if(!v||v.length>3)return;
+  const r=await api("/api/settings/prefix",{prefix:v});
+  if(r){ $("prefixInput").value=r.prefix; $("prefixHint").style.opacity=1; setTimeout(()=>$("prefixHint").style.opacity=0,1500); }
+}
+$("prefixSave").onclick=()=>savePrefix($("prefixInput").value.trim());
+$("prefixInput").addEventListener("keydown",e=>{ if(e.key==="Enter")savePrefix(e.target.value.trim()); });
+for(const p of [".","!","/",","]){
+  const b=document.createElement("button");
+  b.className="w-8 h-8 rounded-lg bg-black/40 border border-indigo-500/25 font-mono hover:border-indigo-400";
+  b.textContent=p; b.onclick=()=>savePrefix(p);
+  $("quickPrefixes").appendChild(b);
+}
+$("logFilter").onchange=e=>{ state.filter=e.target.value; renderLogs(); };
+$("clearLogs").onclick=()=>{ state.logs=[]; renderLogs(); };
+
+function connectWS(){
+  const ws=new WebSocket(`ws://${location.host}/ws`);
+  state.ws=ws;
+  ws.onopen=()=>{ state.retry=0; setConn(true); };
+  ws.onmessage=ev=>{
+    const msg=JSON.parse(ev.data);
+    if(msg.type==="state")applyState(msg.data);
+    else if(msg.type==="metrics")setMetrics(msg.data);
+    else if(msg.type==="log")appendLog(msg);
+    else if(msg.type==="prefix")$("prefixInput").value=msg.prefix;
+  };
+  ws.onclose=()=>{
+    setConn(false);
+    state.retry=Math.min(state.retry+1,6);
+    setTimeout(connectWS,500*state.retry);
+  };
+  ws.onerror=()=>ws.close();
+}
+
+fetch("/api/state").then(r=>r.json()).then(applyState).catch(()=>setConn(false));
+connectWS();
+lucide.createIcons();
+</script>
+</body>
+</html>
