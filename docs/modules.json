@@ -1,0 +1,50 @@
+[
+  {
+    "id": "ai_assistant",
+    "name": "ai_assistant",
+    "version": "1.2.0",
+    "author": "@celestia_dev",
+    "tags": ["ИИ", "Утилиты"],
+    "commands": [".ai"],
+    "description": "Карманный AI-помощник прямо в диалоге. Отправьте .ai с вопросом, чтобы получить ответ, продолжить идею или разобрать сложный текст.",
+    "file": "modules/ai_assistant.py",
+    "icon": "spark",
+    "color": "purple"
+  },
+  {
+    "id": "heart_anim",
+    "name": "heart_anim",
+    "version": "1.0.2",
+    "author": "@stardust",
+    "tags": ["Фан"],
+    "commands": [".react"],
+    "description": "Немного тепла в ленте: превращает сообщение в покадровую анимацию сердца. Ответьте на сообщение командой .react и выберите настроение.",
+    "file": "modules/heart_anim.py",
+    "icon": "heart",
+    "color": "rose"
+  },
+  {
+    "id": "media_saver",
+    "name": "media_saver",
+    "version": "0.9.1",
+    "author": "@orbit_media",
+    "tags": ["Медиа", "Утилиты"],
+    "commands": [".save"],
+    "description": "Сохраняет фото, видео и документы из выбранного сообщения в локальную папку. Удобная организация медиа без лишних пересылок.",
+    "file": "modules/media_saver.py",
+    "icon": "image",
+    "color": "blue"
+  },
+  {
+    "id": "system_status",
+    "name": "system_status",
+    "version": "1.1.0",
+    "author": "@celestia_dev",
+    "tags": ["Система", "Утилиты"],
+    "commands": [".status", ".ping"],
+    "description": "Аптайм, задержка ответа и состояние процесса в одном сообщении. Быстрая диагностика юзербота без подключения к серверу по SSH.",
+    "file": "modules/system_status.py",
+    "icon": "shield",
+    "color": "green"
+  }
+]
