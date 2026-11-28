@@ -25,5 +25,5 @@ __pycache__/
 Thumbs.db
 
 # Локальная документация и контекст для нейросетей
-PROJECT_CONTEXT.md
-MODULES_GUIDE.md
+/PROJECT_CONTEXT.md
+/MODULES_GUIDE.md
