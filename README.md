@@ -8,7 +8,7 @@
 [![Kurigram](https://shields.io)](https://kurigram.icu)
 [![FastAPI](https://shields.io)](http://127.0.0.1:8080)
 
-[Каталог модулей (Celestia Hub)](https://github.io) • [Гайд разработчика](MODULES_GUIDE.md) • [Telegram Сообщество](#сообщество)
+[Каталог модулей (Celestia Hub)](https://dirovary.github.io/Celestia/) • [Гайд разработчика](MODULES_GUIDE.md) • [Telegram Сообщество](https://t.me/CelestiaUserbot)
 
 </div>
 
@@ -21,32 +21,6 @@
 * **Автономный инлайн-помощник:** при первом запуске Celestia сама регистрирует бота через `@BotFather`, настраивает inline-режим и открывает интерактивное меню `.help` с защитой владельца (`owner_id`).
 * **Локальный Web-дашборд (`127.0.0.1:8080`):** управление модулями, смена префикса и живой поток логов через WebSockets без нагрузки на GPU.
 * **Бесшовный интерфейс:** текстовые команды аккуратно редактируют исходное сообщение без лишнего спама в чатах.
-
----
-
-### ◈ Быстрая установка
-
-#### Windows
-```bash
-git clone https://github.com
-cd Celestia
-```
-Скопируйте `.env.example` в `.env`, впишите `API_ID` и `API_HASH` (с [my.telegram.org](https://telegram.org)) и запустите **`start.bat`** (или через терминал):
-```bash
-python -m venv venv
-.\venv\Scripts\activate
-pip install -r requirements.txt
-python main.py
-```
-
-#### Linux / Android (Termux)
-```bash
-git clone https://github.com && cd Celestia
-python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env && nano .env
-python3 main.py
-```
 
 ---
 
@@ -64,9 +38,3 @@ python3 main.py
 | `.prefix <символ>` | Сменить командный префикс |
 | `.ping` | Задержка API и аптайм |
 | `.stop` | Мягкая остановка юзербота |
-
----
-
-### ◈ Создание своих модулей
-
-Хотите написать свой плагин (или сгенерировать его через нейросеть)? Скачайте наш официальный справочник **[MODULES_GUIDE.md](MODULES_GUIDE.md)**, прикрепите его к запросу в Qwen / DeepSeek / ChatGPT и опишите нужную функцию — модуль запустится с первого раза.
