@@ -2651,11 +2651,31 @@ Status   готов к вашим идеям</pre>
     });
 
 
-    const AI_PROMPT = `Опираясь на прикреплённый справочник MODULES_GUIDE.md, напиши готовый к загрузке через .dlmod кастомный модуль для Telegram-юзербота Celestia.
+    const AI_PROMPT = [
+  'Опираясь на прикреплённый справочник MODULES_GUIDE.md, напиши готовый к загрузке через .dlmod кастомный модуль для Telegram-юзербота Celestia.',
+  '',
+  'Задача модуля: [ОПИШИТЕ ЗДЕСЬ, ЧТО ДОЛЖЕН ДЕЛАТЬ МОДУЛЬ И КАКИЕ КОМАНДЫ ИСПОЛЬЗОВАТЬ]',
+  '',
+  'Соблюдай все контракты ядра (ReplyParameters вместо reply_to_message_id, без quote=True, teardown() без аргументов, безопасные задержки против FloodWait). Выведи полный код .py-файла без сокращений.',
+].join('\n');
 
-Задача модуля: [ОПИШИТЕ ЗДЕСЬ, ЧТО ДОЛЖЕН ДЕЛАТЬ МОДУЛЬ И КАКИЕ КОМАНДЫ ИСПОЛЬЗОВАТЬ]
-
-Соблюдай все контракты ядра (ReplyParameters вместо reply_to_message_id, без quote=True, teardown() без аргументов, безопасные задержки против FloodWait). Выведи полный код .py-файла без сокращений.`;
+document
+    .getElementById('copy-ai-prompt')
+    .addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(AI_PROMPT);
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = AI_PROMPT;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      if (typeof toast === 'function') {
+        toast('Промпт для ИИ скопирован в буфер обмена');
+      }
+    });
 
 
     $("#download-guide").addEventListener("click", () => {
