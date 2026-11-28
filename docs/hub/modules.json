@@ -1,0 +1,18 @@
+[
+  {
+    "id": "ai_assistant",
+    "name": "ai_assistant",
+    "version": "1.0.0",
+    "author": "@unknown",
+    "tags": [
+      "Утилиты"
+    ],
+    "commands": [
+      ".ai_assistant"
+    ],
+    "description": "ai_assistant — ИИ-помощник с фолбэком Groq -> Gemini и кнопкой регенерации.",
+    "file": "modules/ai_assistant.py",
+    "icon": "spark",
+    "color": "purple"
+  }
+]
