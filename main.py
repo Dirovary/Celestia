@@ -133,11 +133,11 @@ async def run() -> None:
         dashboard = Dashboard(
             db=db,
             loader=loader,
-            user_client=client,
+            config=cfg,
+            client=client,
             started_at=runtime.started_at,
-            host=cfg.WEB_HOST,
-            port=cfg.WEB_PORT,
         )
+        
 
         if helper is not None:
             helper.dashboard = dashboard
