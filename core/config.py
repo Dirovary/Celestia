@@ -1,15 +1,25 @@
 """Конфигурация Celestia: .env + пути проекта.
 
+Ядро знает только про себя: Telegram, Dashboard, пути. Настройки модулей
+(ключи провайдеров, имена моделей, лимиты) здесь НЕ объявляются — они живут
+в .env и читаются модулем через api.env(...) с пространством имён:
+
+    модуль ai      → AI_GROQ_API_KEY      → SHARED_GROQ_API_KEY      → default
+    модуль weather → WEATHER_API_KEY      → SHARED_API_KEY           → default
+
+Значения берутся из снимка, сделанного при старте (os.environ поверх .env),
+поэтому правка .env требует перезапуска — поведение предсказуемое.
+
 Контракт для main.py:
     cfg = Config.load()      # classmethod, читает .env и переменные окружения
     cfg.ensure_dirs()        # создаёт data/, modules/builtin/, modules/custom/, web/
 
 BOT_TOKEN опционален: пустое значение — штатный сценарий, при котором
 core/bot_setup.py создаёт помощника через @BotFather и кладёт токен в БД.
-Поэтому пустой BOT_TOKEN НЕ считается ошибкой конфигурации, а битый — считается.
+Пустой BOT_TOKEN НЕ ошибка конфигурации, а битый — ошибка.
 
 WEB_TOKEN опционален: пусто → Dashboard сгенерирует токен сам и сохранит
-в settings.web_token. Заданный вручную токен короче 16 символов — ошибка.
+в settings.web_token. Заданный вручную короче 16 символов — ошибка.
 
 Всё через pathlib, без Windows-специфики: работает и в Termux.
 """
@@ -19,6 +29,8 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
+from typing import Mapping
 
 try:  # python-dotenv есть в requirements, но модуль остаётся рабочим и без него
     from dotenv import dotenv_values
@@ -27,7 +39,9 @@ except ImportError:  # pragma: no cover - запасной парсер ниже
 
 from core.security import MIN_TOKEN_LEN
 
-__all__ = ["Config", "ConfigError"]
+__all__ = ["Config", "ConfigError", "ModuleConfig", "SHARED_PREFIX"]
+
+SHARED_PREFIX = "SHARED_"
 
 
 class ConfigError(RuntimeError):
@@ -38,11 +52,11 @@ class ConfigError(RuntimeError):
 _TOKEN_RE = re.compile(r"^\d{5,16}:[A-Za-z0-9_-]{20,}$")
 _HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
+# Ключ снимка .env: латиница в верхнем регистре, цифры и _, до 64 символов.
+_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+
 # Dashboard слушает только локаль — публичный бинд запрещён by design.
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-
-_DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
-_DEFAULT_GEMINI_MODEL = "gemini-3.1-flash"
 
 
 def _clean(value: str | None) -> str:
@@ -51,6 +65,11 @@ def _clean(value: str | None) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
         value = value[1:-1]
     return value.strip()
+
+
+def _norm_key(value: str) -> str:
+    """'groq-api key' → 'GROQ_API_KEY'. Единая нормализация имён настроек."""
+    return re.sub(r"[^A-Za-z0-9]+", "_", str(value or "").strip()).strip("_").upper()
 
 
 def _as_int(raw: str | None, default: int, name: str) -> int:
@@ -88,26 +107,67 @@ def _read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+def _env_snapshot(file_values: dict[str, str]) -> dict[str, str]:
+    """Снимок настроек: .env, поверх него непустые переменные окружения.
+
+    Пустая переменная окружения не затирает значение из файла — иначе
+    заготовка `AI_GROQ_API_KEY=` в шаблоне ломала бы рабочую настройку.
+    """
+    merged: dict[str, str] = {}
+    for raw_key, raw_value in file_values.items():
+        key = _norm_key(raw_key)
+        if _ENV_KEY_RE.match(key):
+            merged[key] = _clean(raw_value)
+    for raw_key, raw_value in os.environ.items():
+        key = _norm_key(raw_key)
+        if not _ENV_KEY_RE.match(key):
+            continue
+        value = _clean(raw_value)
+        if value:
+            merged[key] = value
+    return merged
+
+
+def _url(host: str, port: int) -> str:
+    host_part = f"[{host}]" if ":" in host else host
+    return f"http://{host_part}:{port}"
+
+
+@dataclass(frozen=True)
+class ModuleConfig:
+    """Ограниченный срез конфига для модулей: пути и адрес Dashboard.
+
+    Секретов ядра (API_HASH, SESSION_STRING, BOT_TOKEN, WEB_TOKEN) здесь нет.
+    Настройки самого модуля читаются через api.env(...).
+    """
+
+    BASE_DIR: Path
+    DATA_DIR: Path
+    BUILTIN_DIR: Path
+    CUSTOM_DIR: Path
+    WEB_DIR: Path
+    WEB_HOST: str
+    WEB_PORT: int
+
+    @property
+    def dashboard_url(self) -> str:
+        return _url(self.WEB_HOST, self.WEB_PORT)
+
+
 @dataclass(frozen=True)
 class Config:
     """Неизменяемый снимок настроек на весь процесс."""
 
     # --- Telegram ---
     API_ID: int = 0
-    API_HASH: str = ""
-    BOT_TOKEN: str = ""          # пусто → авторегистрация у @BotFather
-    SESSION_STRING: str = ""     # пусто → файловая сессия в DATA_DIR
-
-    # --- AI-провайдеры (читаются модулем per-request) ---
-    GROQ_API_KEY: str = ""
-    GROQ_MODEL: str = _DEFAULT_GROQ_MODEL
-    GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = _DEFAULT_GEMINI_MODEL
+    API_HASH: str = field(default="", repr=False)
+    BOT_TOKEN: str = field(default="", repr=False)      # пусто → @BotFather
+    SESSION_STRING: str = field(default="", repr=False)  # пусто → файл сессии
 
     # --- Dashboard ---
     WEB_HOST: str = "127.0.0.1"
     WEB_PORT: int = 8080
-    WEB_TOKEN: str = ""          # пусто → генерация и хранение в БД
+    WEB_TOKEN: str = field(default="", repr=False)      # пусто → генерация
 
     # --- Пути ---
     BASE_DIR: Path = field(default_factory=Path.cwd)
@@ -116,6 +176,11 @@ class Config:
     CUSTOM_DIR: Path = field(default_factory=lambda: Path.cwd() / "modules" / "custom")
     WEB_DIR: Path = field(default_factory=lambda: Path.cwd() / "web")
     DB_PATH: Path = field(default_factory=lambda: Path.cwd() / "data" / "celestia.db")
+
+    # --- Снимок .env для модулей (значения не показываем в repr) ---
+    ENV: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}), repr=False, compare=False
+    )
 
     # ------------------------------------------------------------------
     # Загрузка
@@ -137,10 +202,10 @@ class Config:
             base = Path(__file__).resolve().parent.parent
 
         env_path = Path(env_file).expanduser() if env_file is not None else base / ".env"
-        file_values = _read_env_file(env_path)
+        snapshot = _env_snapshot(_read_env_file(env_path))
 
         def get(key: str, default: str = "") -> str:
-            return _clean(os.environ.get(key)) or file_values.get(key, default)
+            return snapshot.get(key, default) or default
 
         api_id = _as_int(get("API_ID"), 0, "API_ID")
         api_hash = get("API_HASH")
@@ -186,10 +251,6 @@ class Config:
             API_HASH=api_hash,
             BOT_TOKEN=bot_token,
             SESSION_STRING=session_string,
-            GROQ_API_KEY=get("GROQ_API_KEY"),
-            GROQ_MODEL=get("GROQ_MODEL", _DEFAULT_GROQ_MODEL) or _DEFAULT_GROQ_MODEL,
-            GEMINI_API_KEY=get("GEMINI_API_KEY"),
-            GEMINI_MODEL=get("GEMINI_MODEL", _DEFAULT_GEMINI_MODEL) or _DEFAULT_GEMINI_MODEL,
             WEB_HOST=web_host,
             WEB_PORT=web_port,
             WEB_TOKEN=web_token,
@@ -199,6 +260,7 @@ class Config:
             CUSTOM_DIR=modules_dir / "custom",
             WEB_DIR=base / "web",
             DB_PATH=data_dir / "celestia.db",
+            ENV=MappingProxyType(snapshot),
         )
 
     # ------------------------------------------------------------------
@@ -208,6 +270,52 @@ class Config:
         """Идемпотентно создаёт рабочие каталоги (в т.ч. modules/custom)."""
         for directory in (self.DATA_DIR, self.BUILTIN_DIR, self.CUSTOM_DIR, self.WEB_DIR):
             directory.mkdir(parents=True, exist_ok=True)
+
+    # ------------------------------------------------------------------
+    # Настройки модулей
+    # ------------------------------------------------------------------
+    @staticmethod
+    def env_prefix(module_name: str) -> str:
+        """'weather' → 'WEATHER_'. Ведущие/замыкающие '_' отбрасываются."""
+        cleaned = _norm_key(module_name)
+        return f"{cleaned}_" if cleaned else "MODULE_"
+
+    def module_env(
+        self, module_name: str, key: str, default: str | None = None
+    ) -> str | None:
+        """Настройка модуля: <MODULE>_<KEY> → SHARED_<KEY> → default.
+
+        Пустое значение считается «не задано». Ключи ядра (API_HASH,
+        SESSION_STRING, BOT_TOKEN, WEB_TOKEN) недоступны: поиск всегда
+        идёт внутри пространства имён модуля или общего SHARED_.
+        """
+        norm = _norm_key(key)
+        if not norm or not _ENV_KEY_RE.match(norm):
+            raise ValueError(
+                f"Имя настройки {key!r}: нужны латинские буквы, цифры и _ "
+                f"(первый символ — буква, до 64 символов)"
+            )
+        for candidate in (self.env_prefix(module_name) + norm, SHARED_PREFIX + norm):
+            value = self.ENV.get(candidate)
+            if value:
+                return value
+        return default
+
+    def env_raw(self, key: str, default: str | None = None) -> str | None:
+        """Прямой доступ к снимку по точному имени — только для ядра."""
+        return self.ENV.get(_norm_key(key)) or default
+
+    def module_view(self) -> ModuleConfig:
+        """Срез конфига, который отдаётся модулям через api.config."""
+        return ModuleConfig(
+            BASE_DIR=self.BASE_DIR,
+            DATA_DIR=self.DATA_DIR,
+            BUILTIN_DIR=self.BUILTIN_DIR,
+            CUSTOM_DIR=self.CUSTOM_DIR,
+            WEB_DIR=self.WEB_DIR,
+            WEB_HOST=self.WEB_HOST,
+            WEB_PORT=self.WEB_PORT,
+        )
 
     # ------------------------------------------------------------------
     # Удобные производные значения
@@ -220,8 +328,7 @@ class Config:
     @property
     def dashboard_url(self) -> str:
         """Адрес без токена — эту строку можно писать в логи/БД."""
-        host = f"[{self.WEB_HOST}]" if ":" in self.WEB_HOST else self.WEB_HOST
-        return f"http://{host}:{self.WEB_PORT}"
+        return _url(self.WEB_HOST, self.WEB_PORT)
 
     def public_view(self) -> dict[str, object]:
         """Безопасный срез для логов/веба: секреты замаскированы."""
@@ -235,10 +342,6 @@ class Config:
             "api_hash": mask(self.API_HASH),
             "bot_token": mask(self.BOT_TOKEN),
             "session_string": "задана" if self.SESSION_STRING else "файл сессии",
-            "groq_api_key": mask(self.GROQ_API_KEY),
-            "groq_model": self.GROQ_MODEL,
-            "gemini_api_key": mask(self.GEMINI_API_KEY),
-            "gemini_model": self.GEMINI_MODEL,
             "web_host": self.WEB_HOST,
             "web_port": self.WEB_PORT,
             "web_token": mask(self.WEB_TOKEN),

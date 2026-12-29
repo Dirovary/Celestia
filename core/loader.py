@@ -1,6 +1,6 @@
 """Горячий загрузчик модулей Celestia.
 
-Гарантии загрузки (шаг 1):
+Гарантии загрузки:
 • атомарная замена: новый модуль импортируется и проходит setup() ДО выгрузки
   старого; при любой ошибке прежняя версия остаётся работать;
 • хендлеры и inline/callback-хуки во время setup() только накапливаются
@@ -9,11 +9,15 @@
 • каждому модулю выдаётся собственный блок групп Pyrogram;
 • повторный вход в загрузчик из setup()/teardown() даёт понятную ошибку.
 
-Производительность и расширяемость (шаг 3):
+Производительность и расширяемость:
 • discover() и snapshot() кэшируются; кэш сбрасывается при любой мутации;
 • реестры inline_hooks / callback_hooks живут здесь и переживают перезагрузку
-  помощника; InlineBot работает с теми же словарями по ссылке;
-• ModuleAPI: config, loader, helper, log(), on_inline(), on_callback().
+  помощника; InlineBot работает с теми же словарями по ссылке.
+
+Доступ модуля к внешнему миру:
+• api.config — ограниченный срез (пути, адрес Dashboard), без секретов ядра;
+• api.env(key, default) — настройки модуля из .env с пространством имён:
+  <MODULE>_<KEY> → SHARED_<KEY> → default. Ядро не знает имён провайдеров.
 
 Метаданные (шапка модуля):
 • в начале файла допускаются комментарии вида
@@ -51,7 +55,7 @@ from pyrogram.handlers import Handler, MessageHandler
 from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from core import ui
-from core.config import Config
+from core.config import Config, ModuleConfig
 from core.database import Database
 from core.logs import broker, log_event
 
@@ -190,6 +194,7 @@ class ModuleAPI:
     def __init__(self, loader: "ModuleLoader", record: ModuleRecord) -> None:
         self._loader = loader
         self._record = record
+        self._module_config: ModuleConfig | None = None
 
     @property
     def client(self) -> Client:
@@ -204,9 +209,11 @@ class ModuleAPI:
         return ui
 
     @property
-    def config(self) -> Config:
-        """Конфиг ядра: ключи провайдеров, пути, настройки веба."""
-        return self._loader.config
+    def config(self) -> ModuleConfig:
+        """Пути и адрес Dashboard. Секретов ядра здесь нет — см. api.env()."""
+        if self._module_config is None:
+            self._module_config = self._loader.config.module_view()
+        return self._module_config
 
     @property
     def loader(self) -> "ModuleLoader":
@@ -235,6 +242,15 @@ class ModuleAPI:
             "commands": list(r.commands),
             "kind": r.kind,
         }
+
+    def env(self, key: str, default: str | None = None) -> str | None:
+        """Настройка модуля из .env: <MODULE>_<KEY> → SHARED_<KEY> → default.
+
+        Модуль weather: api.env("API_KEY") ищет WEATHER_API_KEY, затем
+        SHARED_API_KEY. Пустое значение = «не задано». Значения снимаются
+        при старте процесса: правка .env требует перезапуска.
+        """
+        return self._loader.config.module_env(self._record.name, key, default)
 
     async def prefix(self) -> str:
         return await self.db.get_prefix()

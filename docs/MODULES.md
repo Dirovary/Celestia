@@ -1,10 +1,16 @@
 # Контракт модуля Celestia
 
+Справочник по написанию модулей для юзербота Celestia (ядро 1.1.0).
+Документ самодостаточен: его можно передать ассистенту как единственный
+контекст — сигнатуры и правила ниже точные, додумывать ничего не нужно.
+
 Модуль — один `.py` файл в `modules/builtin/` (системные) или
 `modules/custom/` (устанавливаемые через `.dlmod`).
-Шаблон: `modules/custom/_template.py` (загрузчик пропускает имена с `_`).
+Шаблон: `modules/custom/_template.py` (имена с ведущим `_` загрузчик пропускает).
 
-## Шапка модуля
+---
+
+## 1. Шапка модуля
 
 В самом начале файла, **до первого кода** (включая `from __future__`):
 
@@ -18,13 +24,11 @@
 ```
 
 - Все поля **опциональны**. Модуль без шапки грузится как раньше.
-- Порядок и регистр ключей не важны; дубликаты игнорируется (берётся первый).
-- Поддерживаются английские ключи: `Name / Author / Version / Description /
-  Commands / Tags`.
+- Порядок и регистр ключей не важны; дубликаты игнорируются (берётся первый).
+- Английские ключи равнозначны: `Name / Author / Version / Description / Commands / Tags`.
 - Между шапкой и импортами допускается ведущий docstring.
-- Комментариев нет в AST, поэтому шапка читается через `tokenize` —
-  и читается **до** `exec_module`, так что метаданные видны даже если
-  `setup()` subsequently упал.
+- Комментариев нет в AST, поэтому шапка читается через `tokenize` — и читается
+  **до** `exec_module`, так что метаданные видны даже если `setup()` позже упал.
 - Лимиты: название и автор — 128 символов, версия — 32, описание — 512,
   до 12 тегов по 24 символа, до 32 заявленных команд.
 - `# Команды:` — **декларация**, а не регистрация. Реальные команды создаёт
@@ -32,10 +36,12 @@
 - У **выключенного** модуля шапка не читается: файл на диске не парсится,
   пока модуль не загружен. В панели у него `title = name`, версия пустая.
 
-Где видно: карточка модуля в помощнике (кнопка `ℹ`), версия в списке модулей,
+Где видно: карточка модуля в помощнике, версия в списке модулей,
 `GET /api/state` и WS-события Dashboard.
 
-## Минимальный модуль
+---
+
+## 2. Минимальный модуль
 
 ```python
 # Название: Приветствие
@@ -56,29 +62,43 @@ async def teardown():              # опционально: закрыть се
 
 Установка: `.dlmod` ответом на файл, либо `.dlmod https://.../hello.py`.
 
-## Что предоставляет `api`
+---
 
-| Член | Описание |
-|---|---|
-| `api.client` | Pyrogram-клиент юзербота |
-| `api.db` | БД: `get_setting/set_setting/get_prefix/...` |
-| `api.ui` | HTML-ответы: `success/error/info/panel/respond/esc/StatusIndicator` |
-| `api.config` | Конфиг ядра (ключи провайдеров, пути, веб) |
-| `api.loader` | Загрузчик модулей |
-| `api.helper` | InlineBot или `None`, если помощник не запущен |
-| `api.name` | Машинное имя модуля (= имя файла) |
-| `api.meta` | Метаданные шапки: `name/title/author/version/description/tags/commands/kind` |
-| `await api.prefix()` | Текущий префикс (из кэша, без I/O) |
-| `api.log(level, msg)` | Лог с `source = имя модуля` |
-| `api.add_handler(h, group=None)` | Произвольный хендлер Pyrogram |
+## 3. Что предоставляет `api`
 
-## Регистрация
+| Член | Тип | Описание |
+|---|---|---|
+| `api.client` | `pyrogram.Client` | Клиент юзербота |
+| `api.db` | `Database` | `get_setting/set_setting/delete_setting/get_prefix/...` |
+| `api.ui` | модуль `core.ui` | HTML-ответы и индикатор — раздел 6 |
+| `api.config` | `ModuleConfig` | Только пути и адрес Dashboard, **без секретов** |
+| `api.env(key, default=None)` | `str \| None` | Настройки модуля из `.env` — раздел 5 |
+| `api.loader` | `ModuleLoader` | Загрузчик модулей |
+| `api.helper` | `InlineBot \| None` | Помощник; `None`, если бот не запущен |
+| `api.name` | `str` | Машинное имя (= имя файла) |
+| `api.meta` | `dict` | `name/title/author/version/description/tags/commands/kind` |
+| `await api.prefix()` | `str` | Текущий префикс (из кэша, без I/O) |
+| `api.log(level, msg)` | `None` | Лог с `source = имя модуля` |
+| `api.add_handler(h, group=None)` | `None` | Произвольный хендлер Pyrogram |
+| `@api.on_command(...)` | декоратор | Регистрация команды |
+| `@api.on_inline(prefix)` | декоратор | Inline-хук помощника |
+| `@api.on_callback(prefix)` | декоратор | Callback-хук помощника |
+
+Поля `api.config`: `BASE_DIR`, `DATA_DIR`, `BUILTIN_DIR`, `CUSTOM_DIR`,
+`WEB_DIR` (все `pathlib.Path`), `WEB_HOST`, `WEB_PORT`, свойство `dashboard_url`.
+Больше там ничего нет: `API_HASH`, `SESSION_STRING`, `BOT_TOKEN`, `WEB_TOKEN`
+модулю не выдаются.
+
+---
+
+## 4. Регистрация
 
 ### `@api.on_command(cmd, help_text="", outgoing_only=True)`
 
 `cmd` — строка или список алиасов. Аргументы приходят в `message.command`
-(разбор `shlex`, кавычки поддерживаются). По умолчанию реагирует только на
-исходящие сообщения владельца.
+(разбор `shlex`, кавычки поддерживаются): `message.command[0]` — имя команды
+без префикса, `[1:]` — аргументы. По умолчанию реагирует только на исходящие
+сообщения владельца.
 
 ### `@api.on_inline("prefix")`
 
@@ -89,16 +109,371 @@ async def teardown():              # опционально: закрыть се
 ### `@api.on_callback("prefix")`
 
 Кнопки с `callback_data="prefix:..."`. Хук — `async (client, query)`,
-где `client` — клиент **бота**. Проверка владельца выполняется ядром
-до вызова; хук обязан сам ответить на `query`.
+где `client` — клиент **бота**, не юзербота. Проверка владельца выполняется
+ядром до вызова; хук обязан сам ответить на `query`.
 
-Правила префиксов хуков: `a-z`, далее `a-z0-9_`, 1–16 символов.
+Правила префиксов хуков: `^[a-z][a-z0-9_]{0,15}$`.
 Заняты ядром: `menu, mods, logs, pref, toggle, info, core, system, help`.
 Один префикс — один модуль: конфликт даёт ошибку загрузки, а не тихую подмену.
+`callback_data` ограничена Telegram **64 байтами**.
 
-`callback_data` ограничена Telegram 64 байтами — проверяй длину payload.
+---
 
-## Гарантии ядра
+## 5. Настройки модуля: `.env` и `api.env`
+
+Ядро **не знает** имён провайдеров, моделей и вообще настроек модулей.
+В `core/config.py` объявлены только Telegram, Dashboard и пути.
+
+### 5.1. Соглашение об именах
+
+```
+api.env("KEY")  →  <ИМЯ_МОДУЛЯ>_KEY  →  SHARED_KEY  →  default
+```
+
+- Префикс модуля = имя файла в верхнем регистре: `ai.py` → `AI_`,
+  `weather.py` → `WEATHER_` (ведущие/замыкающие `_` отбрасываются).
+- `SHARED_` — общая настройка для всех модулей. Личный префикс приоритетнее.
+- Имя ключа нормализуется: `api.env("groq-api key")` = `GROQ_API_KEY`.
+- Пустое значение (`AI_GROQ_API_KEY=`) считается **«не задано»**.
+- Значения снимаются при старте: `.env` + поверх него непустые переменные
+  окружения. **Правка `.env` требует перезапуска.**
+
+`.env`:
+
+```dotenv
+SHARED_GROQ_API_KEY=gsk_...          # общий ключ для всех модулей
+AI_GROQ_MODEL=llama-3.3-70b-versatile
+WEATHER_API_KEY=...
+WEATHER_UNITS=metric
+```
+
+### 5.2. Дефолты — в модуле
+
+Имя модели, таймауты, лимиты — константы в самом модуле. Ядро их не хранит
+и не валидирует: обновить модель = править модуль или `.env`, не ядро.
+
+```python
+_DEFAULT_MODEL = "llama-3.3-70b-versatile"
+_DEFAULT_TIMEOUT = 30
+
+async def setup(api):
+    @api.on_command("ai", "Вопрос к AI")
+    async def ai_cmd(client, message):
+        key = api.env("GROQ_API_KEY")            # AI_GROQ_API_KEY → SHARED_GROQ_API_KEY
+        if not key:
+            await api.ui.respond(message, api.ui.error(
+                "Нет ключа",
+                "Задай AI_GROQ_API_KEY или SHARED_GROQ_API_KEY в .env и перезапусти Celestia"))
+            return
+        model = api.env("GROQ_MODEL", _DEFAULT_MODEL)
+        timeout = int(api.env("TIMEOUT", str(_DEFAULT_TIMEOUT)) or _DEFAULT_TIMEOUT)
+        ...
+```
+
+`api.env` возвращает **строку или `None`** — приведение типов делает модуль.
+Некорректное имя ключа (пустое, начинается с цифры) → `ValueError`.
+
+### 5.3. Что недоступно
+
+Ключи ядра (`API_ID`, `API_HASH`, `BOT_TOKEN`, `SESSION_STRING`, `WEB_TOKEN`)
+через `api.env` не читаются: поиск всегда идёт внутри `MODULE_` или `SHARED_`.
+`api.config` их тоже не содержит.
+
+**Это гигиена, а не песочница.** Модуль исполняется с полными правами
+процесса и при желании прочитает `os.environ` напрямую. Пространства имён
+предотвращают случайные коллизии и утечки через интерфейс, а не защищают
+от злонамеренного кода. Ставь только свой код.
+
+### 5.4. Настройки, меняемые на ходу
+
+Если настройку нужно менять без рестарта — храни её в БД, а не в `.env`:
+
+```python
+await api.db.set_setting("weather.units", "metric")
+units = await api.db.get_setting("weather.units", "metric")
+```
+
+Ключи в БД стоит префиксовать именем модуля. `.env` — для секретов и
+стартовых настроек, БД — для изменяемых предпочтений.
+
+---
+
+## 6. Работа с UI
+
+### 6.1. Где живёт визуал
+
+| Что | Где | Зависимость от модулей |
+|---|---|---|
+| HTML-ответы, индикатор | `core/ui.py` → `api.ui` | нет, это ядро |
+| PNG-карточки | `core/renderer.py` | нет, это ядро |
+| Команды `.info / .status / .help` | `modules/builtin/visuals.py` | это **потребитель** |
+
+`visuals.py` ничего не предоставляет другим модулям — он сам пользуется
+`api.ui` и `core.renderer`. Если выключить `.unload visuals`, индикатор
+«выполняется…» и все HTML-хелперы у остальных модулей продолжат работать.
+
+### 6.2. Два правила HTML, которые ломает каждый второй
+
+**Правило 1. Клиент создан с `parse_mode=DISABLED`.**
+Любой прямой вызов без явного `parse_mode` покажет теги как обычный текст:
+
+```python
+# ПЛОХО — в чате появится буквально "<b>Привет</b>"
+await client.send_message(message.chat.id, "<b>Привет</b>")
+
+# ХОРОШО — хелпер сам подставит parse_mode
+await api.ui.respond(message, "<b>Привет</b>")
+
+# ДОПУСТИМО — если очень нужен прямой вызов
+from pyrogram import enums
+await client.send_message(message.chat.id, "<b>Привет</b>",
+                          parse_mode=enums.ParseMode.HTML)
+```
+
+**Правило 2. Telegram понимает не весь HTML.**
+Разрешены: `b/strong`, `i/em`, `u/ins`, `s/strike/del`, `code`, `pre`,
+`blockquote`, `a href`, `spoiler`, `tg-emoji`. Списков, таблиц, `<div>`,
+`<br>` **нет** — перенос строки это `\n`. Неподдержанный тег = ошибка 400.
+
+### 6.3. Экранирование: что автоматически, а что нет
+
+`ui.esc(obj)` = `html.escape(str(obj), quote=False)` — экранирует `< > &`,
+но **не кавычки**. Пригоден для текстовых узлов, не для значений атрибутов.
+
+| Функция | Экранируется само | Сырой HTML — экранируй сам |
+|---|---|---|
+| `success(title, detail)` | `title` | **`detail`** |
+| `error(title, detail)` | `title` | **`detail`** |
+| `info(title, detail)` | `title` | **`detail`** |
+| `panel(title, fields, footer)` | `title`, ключи, значения | **`footer`** |
+| `processing(op, elapsed)` | `op` | — |
+
+`detail` и `footer` намеренно оставлены сырыми, чтобы туда можно было положить
+`<i>`, `<code>` и т.п. Значит, любые внешние данные там — через `esc()`:
+
+```python
+# ПЛОХО — имя пользователя с "<" сломает разметку
+await ui.respond(message, ui.error("Сбой", str(exc)))
+
+# ХОРОШО
+await ui.respond(message, ui.error("Сбой", ui.esc(str(exc))))
+
+# ХОРОШО — footer со своей разметкой и экранированными данными
+await ui.respond(message, ui.panel("Отчёт", {"Город": city},
+                                   footer=f"источник: {ui.esc(source)}"))
+```
+
+Значения в `panel` оборачиваются в `<code>` и экранируются автоматически —
+повторный `esc()` там даст двойное экранирование (`&amp;lt;`). Не надо.
+
+### 6.4. Длина сообщения
+
+Лимит Telegram — 4096 **UTF-16 code units** (эмодзи считается за 2, а не за 1
+символ Python). Все хелперы прогоняют результат через внутренний `_clip`,
+который: считает UTF-16, не рвёт тег посередине, не рвёт HTML-сущность,
+закрывает незакрытые теги и добавляет приписку `⊹ обрезано`.
+
+Вывод: обрезать текст вручную перед `ui.respond` не нужно. Но лучше не
+строить панель на 10 000 символов — обрезка потеряет хвост.
+
+### 6.5. Полный список хелперов `api.ui`
+
+**Конструкторы HTML (синхронные, возвращают `str`):**
+
+| Сигнатура | Результат |
+|---|---|
+| `esc(obj) -> str` | Экранированный текст (`< > &`) |
+| `success(title, detail=None) -> str` | Карточка `✦ title` |
+| `error(title, detail=None) -> str` | Карточка `✖ title` |
+| `info(title, detail=None) -> str` | Карточка `◈ title` |
+| `panel(title, fields, footer=None) -> str` | Панель `▸ ключ: значение` построчно |
+| `processing(op, elapsed=None) -> str` | Плашка `✦ op · 1.2s` / `⊹ выполняется…` |
+| `bar(ratio, width=8) -> str` | Прогресс-бар `[███░░░░░]`, ratio 0..1 |
+
+`fields` в `panel` — `dict` или итерируемое пар `(ключ, значение)`.
+
+**Отправка (async):**
+
+| Сигнатура | Поведение |
+|---|---|
+| `respond(message, html, reply_markup=None) -> Message \| None` | **Основной путь.** Правит исходное сообщение команды; если правка невозможна — отвечает новым |
+| `edit(message, html, reply_markup=None) -> Message \| None` | Только правка. `None` = сообщение мёртвое (удалено/устарело). `MessageNotModified` глотается |
+| `reply(message, html, reply_markup=None) -> Message \| None` | Ответ новым сообщением с цитатой команды |
+| `delete_quietly(message \| None) -> None` | Тихое удаление, ошибки подавляются |
+| `safe_send(method, *args, max_flood_wait=60, **kwargs)` | Обёртка для нестандартных вызовов: один повтор после `FloodWait`, если ожидание ≤ 60 с |
+
+**Индикатор:**
+
+| Сигнатура | Поведение |
+|---|---|
+| `StatusIndicator(message, op, delay=1.2, refresh=3.0)` | Async context manager, правит сообщение команды |
+| `await status.finish(html, reply_markup=None)` | Финальный ответ тем же сообщением |
+| `await status.drop()` | Удалить сообщение команды (медиа-сценарий) |
+| `@with_status(op, delay=1.2)` | Декоратор для `async fn(client, message, ...) -> str` |
+
+**Константы:** `BRAND="✦"`, `PANEL="◈"`, `DETAIL="⊹"`, `FIELD="▸"`,
+`MAX_LEN=4096`, `PARSE_MODE`.
+
+### 6.6. Сценарий A — быстрый ответ
+
+```python
+@api.on_command("hello", "Поздороваться")
+async def hello(client, message):
+    name = " ".join(message.command[1:]) or "мир"
+    await api.ui.respond(message, api.ui.success("Привет", api.ui.esc(name)))
+```
+
+`respond` **отредактирует само сообщение команды** — в чате не остаётся
+ни команды, ни лишнего сообщения. Это фирменное поведение Celestia,
+не обходи его прямыми `send_message`.
+
+### 6.7. Сценарий B — долгая операция
+
+```python
+@api.on_command("report", "Собрать отчёт")
+async def report(client, message):
+    async with api.ui.StatusIndicator(message, "Готовлю отчёт") as status:
+        data = await slow_work()                 # может занять минуты
+        await status.finish(api.ui.panel("Отчёт", data))
+```
+
+Параметры:
+
+| Параметр | По умолчанию | Смысл |
+|---|---|---|
+| `op` | — | Название операции. Его задаёт модуль, дефолтной строки «Celestia думает…» в ядре нет |
+| `delay` | `1.2` с | Пауза перед первым показом. Операция быстрее — индикатор **не появится вообще**, сообщение не моргнёт |
+| `refresh` | `3.0` с | Как часто обновлять счётчик времени |
+
+Что видит пользователь: `✦ Готовлю отчёт · 4.2s` / `⊹ выполняется…`.
+
+Поведение при исключении внутри блока:
+- в лог уходит `ERROR` с текстом и `DEBUG` с трейсбеком (`source` = `ui`);
+- в чат уходит `ui.error("Сбой операции", …)`;
+- исключение **проглатывается** — ядро и остальные модули живут;
+- `asyncio.CancelledError` **пробрасывается** — иначе shutdown повиснет.
+
+Если внутри блока уже вызван `finish()`, повторного ответа при выходе
+не будет (флаг завершённости).
+
+Тот же паттерн декоратором — функция обязана вернуть **строку HTML**:
+
+```python
+@api.on_command("report", "Собрать отчёт")     # внешний: регистрирует обёртку
+@api.ui.with_status("Готовлю отчёт")           # внутренний: рисует индикатор
+async def report(client, message) -> str:
+    data = await slow_work()
+    return api.ui.panel("Отчёт", data)
+```
+
+Порядок декораторов важен: `on_command` сверху. Возврат `None` — ошибка.
+
+### 6.8. Сценарий C — медиа-результат
+
+Картинку нельзя «отредактировать» в текстовое сообщение, поэтому:
+отправляем файл сами, затем удаляем сообщение команды через `drop()`.
+
+```python
+@api.on_command("chart", "График")
+async def chart(client, message):
+    async with api.ui.StatusIndicator(message, "Рисую график") as status:
+        png = await render_chart()
+        bio = io.BytesIO(png)
+        bio.name = "chart.png"
+        # БЕЗ reply_parameters на свою команду: она будет удалена,
+        # и в чате останется плашка «В ответ на удалённое сообщение».
+        await api.ui.safe_send(client.send_photo, message.chat.id, bio)
+        await status.drop()
+```
+
+`drop()` уже удаляет сообщение команды. Вызывать после него
+`ui.delete_quietly(message)` — избыточно (не ломает, но не нужно).
+
+Исключение — ответ на **чужое** сообщение: на него можно привязаться,
+оно остаётся в чате:
+
+```python
+replied = message.reply_to_message
+kwargs = {}
+if replied is not None:
+    kwargs["reply_parameters"] = ReplyParameters(message_id=replied.id)
+await api.ui.safe_send(client.send_photo, message.chat.id, bio, **kwargs)
+```
+
+### 6.9. Кнопки: только через помощника
+
+Инлайн-кнопки — прерогатива ботов. Вся интерактивность Celestia поэтому
+живёт в панели помощника, а не в сообщениях юзербота. Параметр
+`reply_markup` у `respond/edit/reply` есть, но в сообщении юзербота кнопок
+не появится — используй помощника.
+
+Два пути:
+
+**а) свои кнопки** — `@api.on_inline` + `@api.on_callback` (раздел 4);
+
+**б) готовая панель ядра** — так работают `.help` и `.modules`:
+
+```python
+helper = api.helper
+if helper is not None and helper.username:
+    results = await client.get_inline_bot_results(helper.username, "mods:0")
+    if results and results.results:
+        await api.ui.safe_send(client.send_inline_bot_result,
+                               message.chat.id, results.query_id, results.results[0].id)
+        await api.ui.delete_quietly(message)
+        return
+# дальше — текстовый фолбэк, если помощника нет
+```
+
+Служебные inline-маршруты ядра: `menu:main`, `mods:<страница>`, `logs:0`,
+`pref:menu`, `info:<имя_модуля>`.
+
+**Помощник опционален.** Он может быть не создан (лимит ботов у BotFather,
+нет токена). Всегда предусматривай текстовый фолбэк — иначе команда у
+пользователя просто не сработает.
+
+### 6.10. PNG-карточки
+
+Тоже ядро, импортируется напрямую:
+
+```python
+from core.renderer import render_user_card, render_system_card, status_label
+
+png = await render_user_card(user_data, avatar_bytes)   # bytes PNG
+png = await render_system_card(stats)
+label = status_label(user.status, is_bot=user.is_bot)   # "Online" / "Bot" / ...
+```
+
+Обе функции выполняют Pillow в `asyncio.to_thread` — event loop не блокируется.
+Шрифты ищутся лениво при первом рисовании; без системного шрифта кириллица
+транслитерируется. Положи `DejaVuSans.ttf` и `DejaVuSans-Bold.ttf`
+в `assets/fonts/`, чтобы имена отображались как есть.
+
+Рендер может упасть (нет шрифта, битый файл) — оборачивай в `try` и отдавай
+текстовую панель фолбэком, как это делает `visuals.py`.
+
+### 6.11. Анти-паттерны
+
+| Не делай | Делай вместо |
+|---|---|
+| `client.send_message(..., "<b>…</b>")` без `parse_mode` | `ui.respond(...)` |
+| `message.reply_text(...)` напрямую | `ui.respond(...)` — правит команду, не плодит сообщения |
+| `ui.error("Сбой", str(exc))` | `ui.error("Сбой", ui.esc(str(exc)))` |
+| `ui.esc()` вокруг значений в `panel` | передавай как есть, там экранируется само |
+| Ручная обрезка до 4096 символов | доверься `_clip` внутри хелперов |
+| `<br>`, `<div>`, `<ul>` | `\n` и разрешённые теги |
+| Два `StatusIndicator` на одно сообщение | один индикатор на операцию |
+| `status.drop()` + `delete_quietly(message)` | только `drop()` |
+| `reply_parameters` на свою команду при медиа | без него, либо якорь на чужое сообщение |
+| Кнопки в сообщении юзербота | панель помощника |
+| `print()` для диагностики | `api.log("INFO", …)` — попадёт в консоль, БД и веб |
+| Обрезка/правка `loader.snapshot()` | это копия для чтения, не источник правды |
+| Хардкод ключа/модели в коде | `api.env(...)` + дефолт-константа в модуле |
+| Чтение `os.environ` напрямую | `api.env(...)` — пространство имён и общий `SHARED_` |
+
+---
+
+## 7. Гарантии ядра
 
 - **Атомарная загрузка.** Новый модуль импортируется и проходит `setup()`
   до выгрузки старого. Ошибка в `.reload` — прежняя версия продолжает работать.
@@ -110,33 +485,90 @@ async def teardown():              # опционально: закрыть се
 - **Исключение в команде** логируется с трейсбеком и превращается в
   `ui.error` в чате; ядро продолжает работать.
 - **Свой блок групп Pyrogram** на модуль (64 группы), пересечений нет.
+- **Проверка владельца** для callback/inline выполняется ядром до вызова хука.
 
-## Ограничения
+---
+
+## 8. Ограничения
 
 1. **Не вызывай `loader.load_file/reload/unload/toggle` из `setup()`/`teardown()`** —
-   это вернёт ошибку `[contract]`. Нужна горячая операция — вынеси в фоновую задачу.
-2. `__module_name__` ≠ имя файла → отказ загрузки (иначе реестр и диск расходятся).
+   вернётся ошибка `[contract]`. Нужна горячая операция — вынеси в фоновую задачу.
+2. `__module_name__` ≠ имя файла → отказ загрузки.
 3. Имя `system` зарезервировано; `.dlmod` дополнительно запрещает `visuals`, `__init__`.
 4. `ast.parse` при установке — проверка синтаксиса, **не песочница**.
    Модуль исполняется с полными правами процесса. Ставь только свой код.
-5. `teardown()` вызывается при выгрузке/перезагрузке/откате — делай его идемпотентным.
+5. `teardown()` вызывается при выгрузке/перезагрузке/откате — делай идемпотентным.
+6. Префикс команд: 1–3 символа, без пробелов и без `< > & " ' \` \`.
+7. Файл, положенный в `modules/custom/` вручную, появится в списке до 5 секунд
+   (кэш обнаружения). `.dlmod`/`.delmod` сбрасывают кэш немедленно.
+8. `.env` читается один раз при старте — изменения требуют перезапуска.
 
-## Работа с UI
+---
 
-Весь внешний текст — через `api.ui.esc()`. Ответы редактируют исходное
-сообщение команды; `ui.respond` сам откатится в reply, если правка невозможна.
+## 9. Файловая система и данные
 
-Долгая операция:
+Модуль не пишет в `modules/builtin/`. Свои данные — в `api.config.DATA_DIR`.
+Изменяемые предпочтения — через `api.db.get_setting/set_setting` с ключом,
+префиксованным именем модуля (`weather.units`). Секреты и стартовые
+настройки — в `.env` через `api.env`.
+
+---
+
+## 10. Сводка сигнатур (для ассистента)
 
 ```python
-async with api.ui.StatusIndicator(message, "Считаю") as status:
-    data = await slow_work()
-    await status.finish(api.ui.panel("Готово", data))
+# --- регистрация ---
+api.on_command(cmd: str | list[str], help_text: str = "", outgoing_only: bool = True)
+api.on_inline(prefix: str)      # async (payload: str) -> (title, desc, html, markup) | None
+api.on_callback(prefix: str)    # async (client, query) -> None   [client = бот]
+api.add_handler(handler, group: int | None = None)
+
+# --- доступ ---
+api.client; api.db; api.ui; api.loader; api.helper
+api.name: str; api.meta: dict
+api.env(key: str, default: str | None = None) -> str | None   # <MODULE>_KEY → SHARED_KEY → default
+api.config: ModuleConfig      # BASE_DIR, DATA_DIR, BUILTIN_DIR, CUSTOM_DIR, WEB_DIR,
+                              # WEB_HOST, WEB_PORT, .dashboard_url — без секретов
+await api.prefix() -> str
+api.log(level: str, message: str) -> None
+
+# --- ui: конструкторы (sync, -> str) ---
+ui.esc(obj) -> str                       # < > &, БЕЗ кавычек
+ui.success(title, detail=None) -> str    # detail = сырой HTML
+ui.error(title, detail=None) -> str      # detail = сырой HTML
+ui.info(title, detail=None) -> str       # detail = сырой HTML
+ui.panel(title, fields, footer=None) -> str   # footer = сырой HTML; ключи/значения авто-esc
+ui.processing(op, elapsed=None) -> str
+ui.bar(ratio: float, width: int = 8) -> str
+
+# --- ui: отправка (async) ---
+await ui.respond(message, html, reply_markup=None) -> Message | None   # edit -> reply
+await ui.edit(message, html, reply_markup=None) -> Message | None      # None = мёртвое
+await ui.reply(message, html, reply_markup=None) -> Message | None
+await ui.delete_quietly(message | None) -> None
+await ui.safe_send(method, *args, max_flood_wait=60, **kwargs)
+
+# --- ui: индикатор ---
+async with ui.StatusIndicator(message, op, delay=1.2, refresh=3.0) as status:
+    await status.finish(html, reply_markup=None)   # финальный ответ
+    await status.drop()                            # удалить команду (медиа)
+
+@ui.with_status(op, delay=1.2)   # fn(client, message, ...) -> str HTML
+
+# --- PNG (ядро, async, не блокирует loop) ---
+from core.renderer import render_user_card, render_system_card, status_label
+await render_user_card(user_data: dict, avatar_bytes: bytes | None) -> bytes
+await render_system_card(stats: dict) -> bytes
+status_label(status, is_bot=False) -> str
 ```
 
-Медиа-результат: отправь фото сам, затем `await status.drop()` — он уберёт
-и индикатор, и сообщение команды.
-
-## Файловая система
-
-Модуль не должен писать в `modules/builtin/`. Свои данные — в `api.config.DATA_DIR`.
+**Инварианты, которые нельзя нарушать:**
+1. Клиент `parse_mode=DISABLED` → HTML только через `ui.*` или явный `parse_mode`.
+2. Внешний текст → `ui.esc()`; в `panel` значения экранируются сами.
+3. `detail` и `footer` — сырой HTML, экранируй вручную.
+4. Один ответ на команду: `respond` ИЛИ `finish` ИЛИ (`send` + `drop`).
+5. Медиа — без `reply_parameters` на свою команду.
+6. Кнопки — через помощника, с текстовым фолбэком при его отсутствии.
+7. Никаких обращений к загрузчику из `setup()`/`teardown()`.
+8. Настройки — `api.env`, дефолты — константы в модуле; в ядро имена
+   провайдеров и моделей не добавляются.
