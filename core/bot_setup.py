@@ -7,7 +7,6 @@ MessageHandler + asyncio.Queue: ждём ВХОДЯЩЕЕ сообщение о�
 Любая неудача (лимит 20 ботов, таймаут, коллизии юзернейма) — это WARNING
 в консоль и работа юзербота без помощника, а не падение ядра.
 """
-
 from __future__ import annotations
 
 import asyncio
@@ -27,12 +26,13 @@ from core.logs import log_event
 
 BOTFATHER = "BotFather"
 BOTFATHER_ID = 93372553
-
 STEP_PAUSE = 3.5          # пауза между шагами диалога (3–4 с)
 ANSWER_TIMEOUT = 30.0     # сколько ждём ответ BotFather
 USERNAME_ATTEMPTS = 5
 
 TOKEN_RE = re.compile(r"\b(\d{6,12}:[A-Za-z0-9_-]{30,})\b")
+_TOKEN_SHAPE = re.compile(r"^\d{5,16}:[A-Za-z0-9_-]{20,}$")
+
 LIMIT_MARKERS = (
     "too many bots",
     "you have too many",
@@ -41,6 +41,7 @@ LIMIT_MARKERS = (
     "bot limit",
     "sorry, too many",
 )
+
 USERNAME_BUSY_MARKERS = (
     "already taken",
     "already in use",
@@ -78,6 +79,7 @@ class _FatherDialog:
         if self._handler is not None:
             with contextlib.suppress(Exception):
                 self.client.remove_handler(self._handler, self._group)
+            self._handler = None
         return False
 
     async def send(self, text: str) -> None:
@@ -122,7 +124,6 @@ async def _create_bot(dialog: _FatherDialog) -> tuple[str, str] | None:
     """/newbot → имя → юзернейм → токен. Возвращает (token, username) либо None."""
     answer = await dialog.ask("/newbot")
     text = _text_of(answer)
-
     if not text:
         log_event("WARNING", "BotFather не ответил на /newbot — помощник не создан.",
                   source="bot_setup")
@@ -185,27 +186,29 @@ async def _create_bot(dialog: _FatherDialog) -> tuple[str, str] | None:
                   "Не удалось подобрать свободный юзернейм бота — помощник не создан.",
                   source="bot_setup")
         return None
-
+    if not _TOKEN_SHAPE.match(token):
+        log_event("WARNING", "BotFather вернул токен странного формата — помощник не создан.",
+                  source="bot_setup")
+        return None
     return token, username
 
 
 async def _enable_inline(dialog: _FatherDialog, username: str) -> bool:
     """/setinline → выбор бота → placeholder 'help'."""
     answer = await dialog.ask("/setinline")
-    if _text_of(answer) == "":
+    if not _text_of(answer):
         log_event("WARNING", "BotFather не ответил на /setinline.", source="bot_setup")
         return False
 
     await asyncio.sleep(STEP_PAUSE)
     answer = await dialog.ask(f"@{username}")
-    if _text_of(answer) == "":
+    if not _text_of(answer):
         log_event("WARNING", "BotFather не принял выбор бота для inline.", source="bot_setup")
         return False
 
     await asyncio.sleep(STEP_PAUSE)
     answer = await dialog.ask("help")
-    text = _text_of(answer)
-    if not text:
+    if not _text_of(answer):
         log_event("WARNING", "BotFather не подтвердил inline-режим.", source="bot_setup")
         return False
     return True
@@ -227,21 +230,27 @@ async def ensure_helper_token(
 
     stored = await db.get_setting("bot_token", "")
     if stored:
-        username = await db.get_setting("bot_username", "") or None
-        if username is None:
-            username = await _resolve_username(client, stored)
-        return stored, username, False
+        if not _TOKEN_SHAPE.match(stored):
+            log_event("WARNING",
+                      "Токен помощника в БД повреждён — очищаю и создаю нового.",
+                      source="bot_setup")
+            with contextlib.suppress(Exception):
+                await db.delete_setting("bot_token")
+                await db.delete_setting("bot_username")
+        else:
+            username = await db.get_setting("bot_username", "") or None
+            if username is None:
+                username = await _resolve_username(client, stored)
+            return stored, username, False
 
     log_event("INFO", "BOT_TOKEN не задан — создаю помощника через @BotFather…",
               source="bot_setup")
-
     try:
         async with _FatherDialog(client) as dialog:
             created = await _create_bot(dialog)
             if created is None:
                 return None, None, False
             token, username = created
-
             await asyncio.sleep(STEP_PAUSE)
             await _enable_inline(dialog, username)
 
@@ -251,7 +260,6 @@ async def ensure_helper_token(
         log_event("INFO", f"Помощник создан: @{username}, токен сохранён в БД.",
                   source="bot_setup")
         return token, username, True
-
     except Exception as exc:  # noqa: BLE001 — ядро не должно падать
         log_event("WARNING", f"Автосоздание бота не удалось: {exc}. Работаем без помощника.",
                   source="bot_setup")

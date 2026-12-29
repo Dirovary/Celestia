@@ -1,10 +1,11 @@
 """Celestia · точка входа.
 
 Один event loop: юзербот + инлайн-бот + Dashboard + heartbeat.
-Порядок останова: dashboard → helper → loader → client → db.
+Порядок останова: dashboard → helper → loader → client → flush логов → db.
 Уведомление о запуске в «Избранное» НЕ отправляется — только консоль.
-"""
 
+Отказ помощника или Dashboard никогда не роняет юзербот.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -12,17 +13,16 @@ import contextlib
 import signal
 import sys
 import time
-from pathlib import Path
 
 from pyrogram import Client, enums
 
 from core import APP_NAME, __version__
 from core.bot_setup import ensure_helper_token
-from core.config import Config
+from core.config import Config, ConfigError
 from core.database import Database
 from core.inline_bot import InlineBot
 from core.loader import ModuleLoader
-from core.logs import console_line, log_event, setup_logging
+from core.logs import console_line, detach_logging, flush_logs, log_event, setup_logging
 from core.web import Dashboard
 
 HEARTBEAT_INTERVAL = 300.0
@@ -53,7 +53,7 @@ def _install_signal_handlers(runtime: Runtime) -> None:
             loop.add_signal_handler(sig, runtime.request_stop, f"сигнал {name}")
 
 
-async def _heartbeat(client: Client, db: Database, runtime: Runtime) -> None:
+async def _heartbeat(db: Database, runtime: Runtime) -> None:
     """Фоновый пульс ядра: пишет отметку в БД раз в 5 минут."""
     while not runtime.stop_event.is_set():
         try:
@@ -64,8 +64,15 @@ async def _heartbeat(client: Client, db: Database, runtime: Runtime) -> None:
             await asyncio.wait_for(runtime.stop_event.wait(), timeout=HEARTBEAT_INTERVAL)
 
 
-async def _start_client(client: Client) -> None:
-    await client.start()
+def _is_token_error(exc: BaseException) -> bool:
+    """Похоже ли падение помощника на негодный/отозванный токен."""
+    if type(exc).__name__ in {
+        "AccessTokenInvalid", "AccessTokenExpired", "BotTokenInvalid",
+        "BotInvalid", "Unauthorized",
+    }:
+        return True
+    text = str(exc).upper()
+    return "ACCESS_TOKEN" in text or "BOT_TOKEN" in text or "401" in text
 
 
 async def run() -> None:
@@ -73,12 +80,7 @@ async def run() -> None:
     cfg.ensure_dirs()
 
     db = Database(cfg.DB_PATH)
-    await db.open()
-
-    setup_logging(db)
-
     runtime = Runtime()
-    _install_signal_handlers(runtime)
 
     client = Client(
         "celestia",
@@ -97,10 +99,13 @@ async def run() -> None:
     dashboard_task: asyncio.Task | None = None
 
     try:
-        await _start_client(client)
+        await db.open()
+        setup_logging(db)
+        _install_signal_handlers(runtime)
+
+        await client.start()
         me = await client.get_me()
         await db.set_setting("owner_id", str(me.id))
-
         prefix = await db.get_prefix()
 
         loader = ModuleLoader(client=client, db=db, config=cfg)
@@ -114,9 +119,8 @@ async def run() -> None:
         bot_token, bot_username, freshly_created = await ensure_helper_token(
             client=client, db=db, config=cfg
         )
-
         if bot_token:
-            helper = InlineBot(
+            candidate = InlineBot(
                 db=db,
                 loader=loader,
                 config=cfg,
@@ -124,8 +128,27 @@ async def run() -> None:
                 owner_id=me.id,
                 started_at=runtime.started_at,
             )
-            await helper.start()
-            client.celestia_helper = helper
+            try:
+                await candidate.start()
+                helper = candidate
+                client.celestia_helper = helper
+            except Exception as exc:  # noqa: BLE001 — помощник опционален
+                log_event("WARNING",
+                          f"Помощник не запустился: {exc}. Работаем без него.",
+                          source="core")
+                with contextlib.suppress(Exception):
+                    await candidate.stop()
+                helper = None
+                client.celestia_helper = None
+                # токен из БД протух/отозван — убираем, чтобы следующий старт создал нового
+                if not cfg.BOT_TOKEN and _is_token_error(exc):
+                    with contextlib.suppress(Exception):
+                        await db.delete_setting("bot_token")
+                        await db.delete_setting("bot_username")
+                        log_event("INFO",
+                                  "Негодный токен помощника удалён из БД — "
+                                  "при следующем запуске будет создан новый.",
+                                  source="core")
         else:
             helper = None
 
@@ -137,32 +160,25 @@ async def run() -> None:
             client=client,
             started_at=runtime.started_at,
         )
-        
-
         if helper is not None:
             helper.dashboard = dashboard
-        dashboard_task = asyncio.create_task(dashboard.serve(), name="celestia-dashboard")
 
-        heartbeat_task = asyncio.create_task(
-            _heartbeat(client, db, runtime), name="celestia-heartbeat"
-        )
+        dashboard_task = asyncio.create_task(dashboard.serve(), name="celestia-dashboard")
+        heartbeat_task = asyncio.create_task(_heartbeat(db, runtime), name="celestia-heartbeat")
 
         # --- компактный вывод о запуске ---
-        account = (
-            f"@{me.username}" if me.username else (me.first_name or str(me.id))
-        )
+        account = f"@{me.username}" if me.username else (me.first_name or str(me.id))
         modules_line = ", ".join(sorted(r.name for r in loaded)) or "—"
         helper_line = f"@{helper.username}" if helper is not None else "отключён"
 
         log_event("INFO", f"{APP_NAME} v{__version__} · ядро запущено", source="core")
         log_event("INFO", f"Аккаунт: {account} (id {me.id})", source="core")
         log_event("INFO", f"Помощник: {helper_line}", source="core")
-        log_event("INFO", f"Dashboard: http://{cfg.WEB_HOST}:{cfg.WEB_PORT}", source="core")
+        log_event("INFO", f"Dashboard: {cfg.dashboard_url}", source="core")
         log_event("INFO", f"Префикс: {prefix} · Модули: {modules_line}", source="core")
-        
 
         # --- единственный /start созданному боту ---
-        if helper is not None and freshly_created:
+        if helper is not None and freshly_created and helper.username:
             with contextlib.suppress(Exception):
                 await client.send_message(helper.username, "/start")
                 log_event("INFO", f"Отправлен /start @{helper.username}", source="core")
@@ -176,11 +192,10 @@ async def run() -> None:
         raise
     finally:
         # Обратный порядок останова, каждый шаг изолирован.
-        for task in (heartbeat_task,):
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await heartbeat_task
 
         if dashboard is not None:
             with contextlib.suppress(Exception):
@@ -201,6 +216,11 @@ async def run() -> None:
         with contextlib.suppress(Exception):
             await client.stop()
 
+        # Хвост логов дописываем ДО закрытия БД, иначе события останова теряются.
+        with contextlib.suppress(Exception):
+            await flush_logs(timeout=3.0)
+        detach_logging()
+
         with contextlib.suppress(Exception):
             await db.close()
 
@@ -208,11 +228,13 @@ async def run() -> None:
 
 
 def main() -> None:
-  try:
-    asyncio.run(run())
-  except KeyboardInterrupt:
-    pass
-
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        pass
+    except ConfigError as exc:
+        console_line(str(exc), style="red")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

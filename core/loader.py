@@ -1,34 +1,100 @@
 """Горячий загрузчик модулей Celestia.
 
-AST → изолированный import → setup(api); падение = полный откат хендлеров.
-Добавлено: forget(name) — снятие модуля из реестра после удаления файла (.delmod).
-"""
+Гарантии загрузки (шаг 1):
+• атомарная замена: новый модуль импортируется и проходит setup() ДО выгрузки
+  старого; при любой ошибке прежняя версия остаётся работать;
+• хендлеры и inline/callback-хуки во время setup() только накапливаются
+  в записи и публикуются после успешного setup;
+• имя модуля обязано совпадать с именем файла;
+• каждому модулю выдаётся собственный блок групп Pyrogram;
+• повторный вход в загрузчик из setup()/teardown() даёт понятную ошибку.
 
+Производительность и расширяемость (шаг 3):
+• discover() и snapshot() кэшируются; кэш сбрасывается при любой мутации;
+• реестры inline_hooks / callback_hooks живут здесь и переживают перезагрузку
+  помощника; InlineBot работает с теми же словарями по ссылке;
+• ModuleAPI: config, loader, helper, log(), on_inline(), on_callback().
+
+Метаданные (шапка модуля):
+• в начале файла допускаются комментарии вида
+      # Название: Погода
+      # Автор: @nick
+      # Версия: 1.0.0
+      # Описание: ...
+      # Команды: weather, forecast
+      # Теги: utility, api
+• комментариев нет в AST, поэтому шапка читается через tokenize;
+• все поля опциональны: модуль без шапки грузится как раньше;
+• шапка читается ДО exec_module — метаданные доступны даже если setup() упал;
+• расхождение «Команды:» с реальными командами даёт WARNING, не отказ.
+"""
 from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import importlib.util
+import io
+import re
 import shlex
 import sys
 import time
+import tokenize
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Coroutine
+from typing import Any, Awaitable, Callable, Coroutine
 
 from pyrogram import Client, filters
-from pyrogram.handlers import Handler
-from pyrogram.types import Message
+from pyrogram.handlers import Handler, MessageHandler
+from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
+from core import ui
 from core.config import Config
 from core.database import Database
 from core.logs import broker, log_event
-from core import ui
 
 BUILTIN_GROUP_BASE = 101
 CUSTOM_GROUP_BASE = 1001
+GROUP_BLOCK = 64                      # столько групп резервируется под модуль
+DISCOVERY_TTL = 5.0                   # секунд между сканированиями каталогов
+
+NAME_RE = re.compile(r"^[A-Za-z_]\w{0,63}$")
+HOOK_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
+PROTECTED_NAMES = frozenset({"system"})
+
+# Пространства имён callback/inline, занятые самой панелью помощника.
+RESERVED_HOOK_PREFIXES = frozenset({
+    "menu", "mods", "logs", "pref", "toggle", "info", "core", "system", "help",
+})
+
+# Ключи шапки-комментариев → поля ModuleRecord. Регистр ключа не важен.
+META_KEYS = {
+    "название": "title", "name": "title", "title": "title",
+    "автор": "author", "author": "author",
+    "версия": "version", "version": "version",
+    "описание": "description", "description": "description",
+    "команды": "declared_commands", "commands": "declared_commands",
+    "теги": "tags", "tags": "tags",
+}
+
+# Ограничения метаданных: панели Telegram не резиновые.
+META_LIMITS = {"title": 128, "author": 128, "version": 32, "description": 512}
+MAX_TAGS = 12
+TAG_MAX_LEN = 24
+MAX_DECLARED_COMMANDS = 32
+
+# Токены, которые не считаются «началом кода» при чтении шапки.
+# STRING разрешает ведущий docstring между шапкой и импортами.
+_HEADER_SKIP = frozenset({
+    tokenize.ENCODING, tokenize.NL, tokenize.NEWLINE,
+    tokenize.INDENT, tokenize.DEDENT, tokenize.STRING, tokenize.ENDMARKER,
+})
+
+InlineHookResult = tuple[str, str, str, InlineKeyboardMarkup | None]
+InlineHook = Callable[[str], Awaitable[InlineHookResult | None]]
+CallbackHook = Callable[[Client, CallbackQuery], Awaitable[None]]
 
 
 class ModuleLoadError(Exception):
@@ -36,6 +102,54 @@ class ModuleLoadError(Exception):
         super().__init__(f"[{stage}] {detail}")
         self.stage = stage
         self.detail = detail
+
+
+# --------------------------------------------------------------------------
+# Шапка модуля
+# --------------------------------------------------------------------------
+def _split_list(raw: str, max_items: int = 32, max_len: int = 64) -> list[str]:
+    """'weather, forecast' → ['weather', 'forecast'] без дублей и пустых."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in re.split(r"[,;\s]+", (raw or "").strip()):
+        part = part.strip().strip("`\"'")[:max_len]
+        if part and part not in seen:
+            seen.add(part)
+            out.append(part)
+            if len(out) >= max_items:
+                break
+    return out
+
+
+def _read_header(source: str) -> dict[str, str]:
+    """Читает шапку-комментарии до первого настоящего кода.
+
+    Комментариев нет в AST, поэтому разбираем токены. Ведущий docstring
+    пропускается. Никогда не бросает: битая шапка = пустые метаданные.
+    """
+    meta: dict[str, str] = {}
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.COMMENT:
+                key, sep, value = tok.string.lstrip("#").strip().partition(":")
+                if not sep:
+                    continue
+                field_name = META_KEYS.get(key.strip().lower())
+                if field_name and field_name not in meta:
+                    meta[field_name] = value.strip()
+            elif tok.type in _HEADER_SKIP:
+                continue
+            else:
+                break                      # начался код — шапка закончилась
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return meta
+
+
+def _meta_text(header: dict[str, str], key: str) -> str:
+    """Однострочное значение с обрезкой по лимиту поля."""
+    value = " ".join((header.get(key) or "").split())
+    return value[: META_LIMITS.get(key, 128)]
 
 
 @dataclass
@@ -49,17 +163,29 @@ class ModuleRecord:
     name: str
     kind: str
     path: Path
+    mod_name: str = ""
     module: ModuleType | None = None
     teardown: Callable[[], Coroutine[Any, Any, None]] | None = None
     handlers: list[tuple[Handler, int]] = field(default_factory=list)
     commands: dict[str, str] = field(default_factory=dict)
+    # --- метаданные из шапки (все опциональны) ---
+    title: str = ""
+    author: str = ""
+    version: str = ""
+    description: str = ""
+    tags: list[str] = field(default_factory=list)
+    declared_commands: list[str] = field(default_factory=list)
+    inline_hooks: dict[str, InlineHook] = field(default_factory=dict)
+    callback_hooks: dict[str, CallbackHook] = field(default_factory=dict)
     group_base: int = 0
+    group_idx: int = 0
     protected: bool = False
     loaded: bool = False
+    live: bool = False                # хендлеры/хуки реально опубликованы
 
 
 class ModuleAPI:
-    """Публичный контракт модуля. Ничего лишнего."""
+    """Публичный контракт модуля."""
 
     def __init__(self, loader: "ModuleLoader", record: ModuleRecord) -> None:
         self._loader = loader
@@ -78,17 +204,48 @@ class ModuleAPI:
         return ui
 
     @property
+    def config(self) -> Config:
+        """Конфиг ядра: ключи провайдеров, пути, настройки веба."""
+        return self._loader.config
+
+    @property
+    def loader(self) -> "ModuleLoader":
+        return self._loader
+
+    @property
+    def helper(self) -> Any:
+        """InlineBot, если помощник запущен; иначе None."""
+        return getattr(self._loader.client, "celestia_helper", None)
+
+    @property
     def name(self) -> str:
         return self._record.name
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        """Метаданные своего модуля из шапки: название, версия, автор, теги."""
+        r = self._record
+        return {
+            "name": r.name,
+            "title": r.title or r.name,
+            "author": r.author,
+            "version": r.version,
+            "description": r.description,
+            "tags": list(r.tags),
+            "commands": list(r.commands),
+            "kind": r.kind,
+        }
 
     async def prefix(self) -> str:
         return await self.db.get_prefix()
 
-    def add_handler(self, handler: Handler, group: int | None = None) -> None:
-        grp = group if group is not None else self._loader.next_group(self._record)
-        self._loader.client.add_handler(handler, grp)
-        self._record.handlers.append((handler, grp))
+    def log(self, level: str, message: str) -> None:
+        log_event(level, message, source=self._record.name)
 
+    def add_handler(self, handler: Handler, group: int | None = None) -> None:
+        self._loader._register(self._record, handler, group)
+
+    # ---------- команды ----------
     def on_command(
         self,
         cmd: str | list[str],
@@ -96,6 +253,7 @@ class ModuleAPI:
         outgoing_only: bool = True,
     ) -> Callable:
         names = [cmd] if isinstance(cmd, str) else list(cmd)
+        lowered = {n.lower() for n in names}
         record = self._record
         loader = self._loader
 
@@ -107,6 +265,7 @@ class ModuleAPI:
                 text = message.text or message.caption
                 if not text:
                     return False
+                # get_prefix() отдаёт значение из памяти — без I/O на сообщение
                 prefix = await loader.db.get_prefix()
                 if not text.startswith(prefix):
                     return False
@@ -120,32 +279,81 @@ class ModuleAPI:
                 if not parts:
                     return False
                 head = parts[0].split("@", 1)[0].lower()
-                if head not in {n.lower() for n in names}:
+                if head not in lowered:
                     return False
                 message.command = parts
                 return True
 
             flt = filters.create(dynamic_filter, name=f"CelestiaCmd_{record.name}")
             if outgoing_only:
-                flt = flt & filters.me
+                # filters.me первым: дешёвая проверка отсекает чужие сообщения
+                flt = filters.me & flt
 
             async def guarded(client: Client, message: Message) -> None:
                 try:
                     await fn(client, message)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     log_event("ERROR", f"{record.name}: {exc}", source=record.name)
                     log_event("DEBUG", traceback.format_exc(), source=record.name)
-                    with __import__("contextlib").suppress(Exception):
+                    with contextlib.suppress(Exception):
                         await ui.respond(
                             message,
                             ui.error("Ошибка модуля", ui.esc(f"{record.name}: {exc}")),
                         )
 
-            from pyrogram.handlers import MessageHandler
-
             loader._register(record, MessageHandler(guarded, flt))
             return fn
 
+        return decorator
+
+    # ---------- inline-хуки помощника ----------
+    def on_inline(self, prefix: str, handler: InlineHook | None = None) -> Any:
+        """Регистрация inline-хука: срабатывает на запрос '<prefix>:<payload>'.
+
+        Хук — async (payload: str) -> (title, description, html, markup) | None.
+        None означает «не моё, показать стандартную панель».
+        Вызывается только для владельца. Можно использовать как декоратор
+        или передать обработчик вторым аргументом.
+        """
+        key = self._loader._check_hook("inline", prefix, self._record)
+        record = self._record
+
+        def register(fn: InlineHook) -> InlineHook:
+            if not asyncio.iscoroutinefunction(fn):
+                raise ModuleLoadError("contract", f"inline-хук {key!r} должен быть async")
+            record.inline_hooks[key] = fn
+            return fn
+
+        if handler is not None:
+            return register(handler)
+
+        def decorator(fn: InlineHook) -> InlineHook:
+            return register(fn)
+        return decorator
+
+    def on_callback(self, prefix: str, handler: CallbackHook | None = None) -> Any:
+        """Регистрация callback-хука: кнопки с callback_data '<prefix>:...'.
+
+        Хук — async (client, query), где client — клиент ПОМЕЩНИКА (бота).
+        Проверка владельца выполняется помощником ДО вызова хука.
+        Хук обязан сам ответить на query (query.answer / edit).
+        """
+        key = self._loader._check_hook("callback", prefix, self._record)
+        record = self._record
+
+        def register(fn: CallbackHook) -> CallbackHook:
+            if not asyncio.iscoroutinefunction(fn):
+                raise ModuleLoadError("contract", f"callback-хук {key!r} должен быть async")
+            record.callback_hooks[key] = fn
+            return fn
+
+        if handler is not None:
+            return register(handler)
+
+        def decorator(fn: CallbackHook) -> CallbackHook:
+            return register(fn)
         return decorator
 
 
@@ -155,38 +363,131 @@ class ModuleLoader:
         self.db = db
         self.config = config
         self.records: dict[str, ModuleRecord] = {}
-        self._group_counters: dict[str, int] = {}
+
+        # Реестры хуков помощника: InlineBot берёт эти же словари по ссылке.
+        self.inline_hooks: dict[str, InlineHook] = {}
+        self.callback_hooks: dict[str, CallbackHook] = {}
+        self._hook_owners: dict[tuple[str, str], str] = {}
+
         self._lock = asyncio.Lock()
+        self._lock_owner: asyncio.Task | None = None
+        self._seq = 0
+        self._block_cursor: dict[str, int] = {
+            "builtin": BUILTIN_GROUP_BASE,
+            "custom": CUSTOM_GROUP_BASE,
+        }
+        self._discover_cache: list[tuple[str, Path]] | None = None
+        self._discover_ts: float = 0.0
+        self._snapshot_cache: list[dict[str, Any]] | None = None
+
+    # ---------- кэши ----------
+    def invalidate_caches(self) -> None:
+        """Сброс кэша диска и снимка. Вызывается при любой мутации."""
+        self._discover_cache = None
+        self._discover_ts = 0.0
+        self._snapshot_cache = None
+
+    # ---------- защита от повторного входа ----------
+    def _guard_reentry(self, op: str) -> None:
+        if self._lock.locked() and self._lock_owner is asyncio.current_task():
+            raise ModuleLoadError(
+                "contract",
+                f"{op}() вызван из setup()/teardown() того же модуля — это привело бы "
+                f"к взаимной блокировке загрузчика. Вынеси вызов в фоновую задачу.",
+            )
+
+    @contextlib.asynccontextmanager
+    async def _critical(self, op: str):
+        self._guard_reentry(op)
+        async with self._lock:
+            self._lock_owner = asyncio.current_task()
+            try:
+                yield
+            finally:
+                self._lock_owner = None
 
     # ---------- группы ----------
+    def _alloc_block(self, kind: str) -> int:
+        base = self._block_cursor.get(
+            kind, BUILTIN_GROUP_BASE if kind == "builtin" else CUSTOM_GROUP_BASE)
+        self._block_cursor[kind] = base + GROUP_BLOCK
+        return base
 
     def next_group(self, record: ModuleRecord) -> int:
-        base = record.group_base or (
-            BUILTIN_GROUP_BASE if record.kind == "builtin" else CUSTOM_GROUP_BASE
-        )
-        record.group_base = base
-        idx = self._group_counters.get(record.name, 0)
-        self._group_counters[record.name] = idx + 1
-        return base + idx
+        if record.group_base == 0 or record.group_idx >= GROUP_BLOCK:
+            record.group_base = self._alloc_block(record.kind)
+            record.group_idx = 0
+        group = record.group_base + record.group_idx
+        record.group_idx += 1
+        return group
 
-    def _register(self, record: ModuleRecord, handler: Handler) -> None:
-        grp = self.next_group(record)
-        self.client.add_handler(handler, grp)
+    def _register(self, record: ModuleRecord, handler: Handler, group: int | None = None) -> None:
+        grp = group if group is not None else self.next_group(record)
         record.handlers.append((handler, grp))
+        if record.live:
+            self.client.add_handler(handler, grp)
+
+    # ---------- хуки ----------
+    def _check_hook(self, kind: str, prefix: str, record: ModuleRecord) -> str:
+        key = (prefix or "").strip().lower()
+        if not HOOK_RE.match(key):
+            raise ModuleLoadError(
+                "contract",
+                f"{kind}-префикс {prefix!r}: нужны 1–16 символов a-z, 0-9, _ "
+                f"и первый символ — буква",
+            )
+        if key in RESERVED_HOOK_PREFIXES:
+            raise ModuleLoadError("contract", f"{kind}-префикс {key!r} зарезервирован ядром")
+        owner = self._hook_owners.get((kind, key))
+        if owner is not None and owner != record.name:
+            raise ModuleLoadError(
+                "contract", f"{kind}-префикс {key!r} уже занят модулем {owner}")
+        own = record.inline_hooks if kind == "inline" else record.callback_hooks
+        if key in own:
+            raise ModuleLoadError(
+                "contract", f"повторная регистрация {kind}-префикса {key!r}")
+        return key
+
+    def _publish_hooks(self, record: ModuleRecord) -> None:
+        for key, fn in record.inline_hooks.items():
+            self.inline_hooks[key] = fn
+            self._hook_owners[("inline", key)] = record.name
+        for key, fn in record.callback_hooks.items():
+            self.callback_hooks[key] = fn
+            self._hook_owners[("callback", key)] = record.name
+
+    def _withdraw_hooks(self, record: ModuleRecord) -> None:
+        for kind, keys in (("inline", record.inline_hooks), ("callback", record.callback_hooks)):
+            registry = self.inline_hooks if kind == "inline" else self.callback_hooks
+            for key in keys:
+                if self._hook_owners.get((kind, key)) == record.name:
+                    registry.pop(key, None)
+                    self._hook_owners.pop((kind, key), None)
 
     # ---------- обнаружение ----------
-
     def discover(self) -> list[tuple[str, Path]]:
+        now = time.monotonic()
+        if self._discover_cache is not None and now - self._discover_ts < DISCOVERY_TTL:
+            return list(self._discover_cache)
+
         found: list[tuple[str, Path]] = []
         for kind, directory in (("builtin", self.config.BUILTIN_DIR),
                                 ("custom", self.config.CUSTOM_DIR)):
-            if not directory.exists():
+            try:
+                if not directory.is_dir():
+                    continue
+                paths = sorted(directory.glob("*.py"))
+            except OSError as exc:
+                log_event("WARNING", f"Каталог {directory} недоступен: {exc}", source="loader")
                 continue
-            for path in sorted(directory.glob("*.py")):
+            for path in paths:
                 if path.stem.startswith("_"):
                     continue
                 found.append((kind, path))
-        return found
+
+        self._discover_cache = found
+        self._discover_ts = now
+        return list(found)
 
     def find_path(self, name: str) -> tuple[str, Path] | None:
         for kind, path in self.discover():
@@ -195,8 +496,8 @@ class ModuleLoader:
         return None
 
     # ---------- загрузка ----------
-
     async def load_all(self) -> list[ModuleRecord]:
+        self.invalidate_caches()
         loaded: list[ModuleRecord] = []
         for kind, path in self.discover():
             name = path.stem
@@ -211,21 +512,26 @@ class ModuleLoader:
         return loaded
 
     async def load_file(self, path: Path, kind: str | None = None) -> ModuleRecord:
-        async with self._lock:
+        async with self._critical("load_file"):
             return await self._load_file_locked(path, kind)
 
     async def _load_file_locked(self, path: Path, kind: str | None) -> ModuleRecord:
         path = Path(path)
-        if not path.exists():
+        if not path.is_file():
             raise ModuleLoadError("lookup", f"файл не найден: {path}")
-
         kind = kind or ("builtin" if path.parent == self.config.BUILTIN_DIR else "custom")
-        source = path.read_text(encoding="utf-8")
+
+        try:
+            source = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ModuleLoadError("read", f"{type(exc).__name__}: {exc}") from exc
 
         try:
             tree = ast.parse(source, filename=str(path))
         except SyntaxError as exc:
             raise ModuleLoadError("syntax", f"{exc.msg} (строка {exc.lineno})") from exc
+
+        header = _read_header(source)
 
         declared: str | None = None
         for node in tree.body:
@@ -234,12 +540,25 @@ class ModuleLoader:
                     if isinstance(target, ast.Name) and target.id == "__module_name__":
                         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                             declared = node.value.value
+
         name = declared or path.stem
+        if not NAME_RE.match(name):
+            raise ModuleLoadError("contract", f"недопустимое имя модуля: {name!r}")
+        if declared is not None and declared != path.stem:
+            raise ModuleLoadError(
+                "contract",
+                f"__module_name__={declared!r} не совпадает с именем файла {path.stem!r}. "
+                f"Переименуй файл или поправь __module_name__.",
+            )
+        if name in PROTECTED_NAMES and kind != "builtin":
+            raise ModuleLoadError("contract", f"имя {name!r} зарезервировано ядром")
 
-        if name in self.records and self.records[name].loaded:
-            await self._unload_locked(name, keep_state=True)
+        existing = self.records.get(name)
+        if existing is not None and existing.path != path:
+            raise ModuleLoadError("name", f"имя {name!r} уже занято модулем {existing.path}")
 
-        mod_name = f"celestia_mod_{kind}_{path.stem}"
+        self._seq += 1
+        mod_name = f"celestia_mod_{kind}_{path.stem}_{self._seq}"
         spec = importlib.util.spec_from_file_location(mod_name, path)
         if spec is None or spec.loader is None:
             raise ModuleLoadError("import", "не удалось создать spec")
@@ -262,134 +581,247 @@ class ModuleLoader:
             sys.modules.pop(mod_name, None)
             raise ModuleLoadError("contract", "teardown должен быть async без аргументов")
 
+        # --- staging: хендлеры и хуки копятся в записи, но ещё не опубликованы ---
         record = ModuleRecord(
             name=name,
             kind=kind,
             path=path,
+            mod_name=mod_name,
             module=module,
             teardown=teardown,
-            protected=(name == "system"),
+            protected=(name in PROTECTED_NAMES),
+            title=_meta_text(header, "title") or name,
+            author=_meta_text(header, "author"),
+            version=_meta_text(header, "version"),
+            description=_meta_text(header, "description"),
+            tags=[t.lower() for t in _split_list(header.get("tags", ""), MAX_TAGS, TAG_MAX_LEN)],
+            declared_commands=_split_list(
+                header.get("declared_commands", ""), MAX_DECLARED_COMMANDS, 64),
         )
-        self.records[name] = record
         api = ModuleAPI(self, record)
-
         try:
             await setup(api)
+        except asyncio.CancelledError:
+            await self._rollback(record)
+            sys.modules.pop(mod_name, None)
+            raise
+        except ModuleLoadError:
+            await self._rollback(record)
+            sys.modules.pop(mod_name, None)
+            raise
         except Exception as exc:  # noqa: BLE001
             await self._rollback(record)
-            self.records.pop(name, None)
             sys.modules.pop(mod_name, None)
             raise ModuleLoadError("setup", f"{type(exc).__name__}: {exc}") from exc
 
+        # --- точка невозврата: старый модуль трогаем только после успеха нового ---
+        if existing is not None:
+            await self._unload_locked(name, keep_state=True)
+
+        self.records[name] = record
+        for handler, group in record.handlers:
+            self.client.add_handler(handler, group)
+        self._publish_hooks(record)
+        record.live = True
         record.loaded = True
+
         await self.db.set_module_enabled(name, True)
-        log_event("INFO", f"Модуль загружен: {name} ({kind})", source="loader")
+        self.invalidate_caches()
+        self._warn_command_conflicts(record)
+        self._warn_header_mismatch(record)
+        version_part = f" v{record.version}" if record.version else ""
+        log_event("INFO", f"Модуль загружен: {name}{version_part} ({kind})", source="loader")
         return record
 
+    def _warn_command_conflicts(self, record: ModuleRecord) -> None:
+        for cmd in record.commands:
+            for other in self.records.values():
+                if other is record or not other.loaded:
+                    continue
+                if cmd in other.commands:
+                    log_event(
+                        "WARNING",
+                        f"Команда '{cmd}' есть и в {other.name}, и в {record.name}: "
+                        f"сработает модуль с меньшей группой ({other.name}).",
+                        source="loader",
+                    )
+
+    def _warn_header_mismatch(self, record: ModuleRecord) -> None:
+        """Шапка врёт про команды — предупреждаем, но не блокируем загрузку."""
+        if not record.declared_commands:
+            return
+        registered = {c.lower() for c in record.commands}
+        declared = {c.lower().lstrip(".") for c in record.declared_commands}
+        missing = sorted(declared - registered)
+        extra = sorted(registered - declared)
+        if missing:
+            log_event("WARNING",
+                      f"{record.name}: в шапке заявлены команды, которых нет: "
+                      f"{', '.join(missing)}",
+                      source="loader")
+        if extra:
+            log_event("INFO",
+                      f"{record.name}: команды не указаны в шапке: {', '.join(extra)}",
+                      source="loader")
+
     async def _rollback(self, record: ModuleRecord) -> None:
-        for handler, group in record.handlers:
-            with __import__("contextlib").suppress(Exception):
-                self.client.remove_handler(handler, group)
+        if record.live:
+            for handler, group in record.handlers:
+                with contextlib.suppress(Exception):
+                    self.client.remove_handler(handler, group)
+            self._withdraw_hooks(record)
         record.handlers.clear()
+        record.inline_hooks.clear()
+        record.callback_hooks.clear()
+        record.live = False
         if record.teardown is not None:
-            with __import__("contextlib").suppress(Exception):
+            try:
                 await record.teardown()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log_event("WARNING", f"{record.name}: teardown: {exc}", source="loader")
+                log_event("DEBUG", traceback.format_exc(), source="loader")
+
+    def _detach(self, record: ModuleRecord) -> None:
+        if record.mod_name:
+            sys.modules.pop(record.mod_name, None)
 
     # ---------- выгрузка ----------
-
     async def unload(self, name: str, keep_state: bool = False) -> bool:
-        async with self._lock:
+        async with self._critical("unload"):
             return await self._unload_locked(name, keep_state=keep_state)
 
     async def _unload_locked(self, name: str, keep_state: bool) -> bool:
         record = self.records.get(name)
         if record is None:
             return False
-        await self._rollback(record)
+        was_loaded = record.loaded
+        if was_loaded:
+            await self._rollback(record)
         record.loaded = False
-        sys.modules.pop(f"celestia_mod_{record.kind}_{record.path.stem}", None)
+        record.live = False
+        self._detach(record)
         if not keep_state:
             await self.db.set_module_enabled(name, False)
-        log_event("INFO", f"Модуль выгружен: {name}", source="loader")
-        return True
+        self.invalidate_caches()
+        if was_loaded:
+            log_event("INFO", f"Модуль выгружен: {name}", source="loader")
+        return was_loaded
 
     async def forget(self, name: str) -> None:
-        """Снимает модуль с учёта полностью (после удаления файла)."""
-        async with self._lock:
+        """Снимает модуль с учёта полностью (после удаления файла).
+
+        Если модуль уже выгружен — teardown повторно НЕ вызывается.
+        """
+        async with self._critical("forget"):
             record = self.records.pop(name, None)
             if record is not None:
-                await self._rollback(record)
-                sys.modules.pop(f"celestia_mod_{record.kind}_{record.path.stem}", None)
-            self._group_counters.pop(name, None)
+                if record.loaded:
+                    await self._rollback(record)
+                record.loaded = False
+                record.live = False
+                self._detach(record)
+            self.invalidate_caches()
 
     async def reload(self, name: str) -> ModuleRecord:
-        found = self.find_path(name)
-        if found is None:
-            record = self.records.get(name)
-            if record is None:
-                raise ModuleLoadError("lookup", f"модуль не найден: {name}")
-            kind, path = record.kind, record.path
-        else:
-            kind, path = found
-        enabled = await self.db.is_module_enabled(name)
-        async with self._lock:
-            await self._unload_locked(name, keep_state=True)
-            rec = await self._load_file_locked(path, kind)
-        await self.db.set_module_enabled(name, enabled)
-        if not enabled:
-            async with self._lock:
-                await self._unload_locked(name, keep_state=True)
-        await self.push_state()
-        return rec
+        try:
+            async with self._critical("reload"):
+                self.invalidate_caches()
+                record = self.records.get(name)
+                found = self.find_path(name)
+                if found is None:
+                    if record is None:
+                        raise ModuleLoadError("lookup", f"модуль не найден: {name}")
+                    kind, path = record.kind, record.path
+                else:
+                    kind, path = found
+
+                was_enabled = await self.db.is_module_enabled(name)
+                rec = await self._load_file_locked(path, kind)
+                if not was_enabled:
+                    await self._unload_locked(name, keep_state=True)
+                    await self.db.set_module_enabled(name, False)
+            return rec
+        finally:
+            await self.push_state()
 
     async def unload_all(self) -> None:
-        for name in list(self.records):
-            with __import__("contextlib").suppress(Exception):
-                await self.unload(name, keep_state=True)
+        async with self._critical("unload_all"):
+            for name in list(self.records):
+                try:
+                    await self._unload_locked(name, keep_state=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log_event("WARNING", f"Выгрузка {name}: {exc}", source="loader")
+            self.invalidate_caches()
 
     async def toggle(self, name: str) -> bool:
-        record = self.records.get(name)
-        if record is not None and record.loaded:
-            await self.unload(name)
-            await self.push_state()
-            return False
-        found = self.find_path(name)
-        if found is None:
-            raise ModuleLoadError("lookup", f"модуль не найден: {name}")
-        kind, path = found
-        await self.load_file(path, kind=kind)
-        await self.db.set_module_enabled(name, True)
+        async with self._critical("toggle"):
+            record = self.records.get(name)
+            if record is not None and record.loaded:
+                await self._unload_locked(name, keep_state=False)
+                state = False
+            else:
+                found = self.find_path(name)
+                if found is None:
+                    raise ModuleLoadError("lookup", f"модуль не найден: {name}")
+                kind, path = found
+                await self._load_file_locked(path, kind)
+                state = True
         await self.push_state()
-        return True
+        return state
 
     # ---------- состояние ----------
+    @staticmethod
+    def _view(name: str, kind: str, rec: ModuleRecord | None,
+              protected: bool) -> dict[str, Any]:
+        return {
+            "name": name,
+            "kind": kind,
+            "loaded": bool(rec and rec.loaded),
+            "enabled": bool(rec and rec.loaded),
+            "protected": protected,
+            "title": (rec.title if rec else "") or name,
+            "author": rec.author if rec else "",
+            "version": rec.version if rec else "",
+            "description": rec.description if rec else "",
+            "tags": list(rec.tags) if rec else [],
+            "declared_commands": list(rec.declared_commands) if rec else [],
+            "commands": [
+                {"name": c, "help": h} for c, h in (rec.commands.items() if rec else [])
+            ],
+        }
+
+    @staticmethod
+    def _copy_view(m: dict[str, Any]) -> dict[str, Any]:
+        """Наружу отдаём копии: модуль не должен испортить кэш ядра."""
+        return dict(
+            m,
+            commands=list(m["commands"]),
+            tags=list(m["tags"]),
+            declared_commands=list(m["declared_commands"]),
+        )
 
     def snapshot(self) -> list[dict[str, Any]]:
+        """Снимок для бота/веба. Кэшируется; наружу отдаются копии."""
+        if self._snapshot_cache is not None:
+            return [self._copy_view(m) for m in self._snapshot_cache]
+
         seen: dict[str, dict[str, Any]] = {}
         for kind, path in self.discover():
             name = path.stem
             rec = self.records.get(name)
-            seen[name] = {
-                "name": name,
-                "kind": kind,
-                "loaded": bool(rec and rec.loaded),
-                "enabled": bool(rec and rec.loaded),
-                "protected": name == "system",
-                "commands": [
-                    {"name": c, "help": h} for c, h in (rec.commands.items() if rec else [])
-                ],
-            }
+            seen[name] = self._view(name, kind, rec, name in PROTECTED_NAMES)
         for name, rec in self.records.items():
             if name not in seen:
-                seen[name] = {
-                    "name": name,
-                    "kind": rec.kind,
-                    "loaded": rec.loaded,
-                    "enabled": rec.loaded,
-                    "protected": rec.protected,
-                    "commands": [{"name": c, "help": h} for c, h in rec.commands.items()],
-                }
-        return sorted(seen.values(), key=lambda m: (m["kind"] != "builtin", m["name"]))
+                seen[name] = self._view(name, rec.kind, rec, rec.protected)
+
+        result = sorted(seen.values(), key=lambda m: (m["kind"] != "builtin", m["name"]))
+        self._snapshot_cache = result
+        return [self._copy_view(m) for m in result]
 
     async def push_state(self) -> None:
+        self.invalidate_caches()
         broker.publish({"type": "state", "modules": self.snapshot(), "ts": time.time()})

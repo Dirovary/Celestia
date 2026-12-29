@@ -4,13 +4,15 @@
     cfg = Config.load()      # classmethod, читает .env и переменные окружения
     cfg.ensure_dirs()        # создаёт data/, modules/builtin/, modules/custom/, web/
 
-BOT_TOKEN опционален: пустое значение — это штатный сценарий, при котором
+BOT_TOKEN опционален: пустое значение — штатный сценарий, при котором
 core/bot_setup.py создаёт помощника через @BotFather и кладёт токен в БД.
 Поэтому пустой BOT_TOKEN НЕ считается ошибкой конфигурации, а битый — считается.
 
+WEB_TOKEN опционален: пусто → Dashboard сгенерирует токен сам и сохранит
+в settings.web_token. Заданный вручную токен короче 16 символов — ошибка.
+
 Всё через pathlib, без Windows-специфики: работает и в Termux.
 """
-
 from __future__ import annotations
 
 import os
@@ -23,6 +25,7 @@ try:  # python-dotenv есть в requirements, но модуль остаётс
 except ImportError:  # pragma: no cover - запасной парсер ниже
     dotenv_values = None
 
+from core.security import MIN_TOKEN_LEN
 
 __all__ = ["Config", "ConfigError"]
 
@@ -64,7 +67,6 @@ def _read_env_file(path: Path) -> dict[str, str]:
     """Читает .env: сначала python-dotenv, иначе простой построчный разбор."""
     if not path.is_file():
         return {}
-
     if dotenv_values is not None:
         try:
             raw = dotenv_values(path, encoding="utf-8-sig")
@@ -105,6 +107,7 @@ class Config:
     # --- Dashboard ---
     WEB_HOST: str = "127.0.0.1"
     WEB_PORT: int = 8080
+    WEB_TOKEN: str = ""          # пусто → генерация и хранение в БД
 
     # --- Пути ---
     BASE_DIR: Path = field(default_factory=Path.cwd)
@@ -117,7 +120,6 @@ class Config:
     # ------------------------------------------------------------------
     # Загрузка
     # ------------------------------------------------------------------
-
     @classmethod
     def load(
         cls,
@@ -144,9 +146,9 @@ class Config:
         api_hash = get("API_HASH")
         bot_token = get("BOT_TOKEN")
         session_string = get("SESSION_STRING")
-
         web_host = get("WEB_HOST", "127.0.0.1") or "127.0.0.1"
         web_port = _as_int(get("WEB_PORT"), 8080, "WEB_PORT")
+        web_token = get("WEB_TOKEN")
 
         problems: list[str] = []
         if api_id <= 0:
@@ -164,6 +166,13 @@ class Config:
             )
         if not 1 <= web_port <= 65535:
             problems.append(f"WEB_PORT={web_port} вне диапазона 1..65535")
+        if web_token and len(web_token) < MIN_TOKEN_LEN:
+            problems.append(
+                f"WEB_TOKEN короче {MIN_TOKEN_LEN} символов — очисти поле "
+                f"(токен создастся сам) или задай длинный случайный"
+            )
+        if web_token and any(ch.isspace() for ch in web_token):
+            problems.append("WEB_TOKEN не должен содержать пробелов")
 
         if problems:
             raise ConfigError(
@@ -172,7 +181,6 @@ class Config:
 
         data_dir = base / "data"
         modules_dir = base / "modules"
-
         return cls(
             API_ID=api_id,
             API_HASH=api_hash,
@@ -184,6 +192,7 @@ class Config:
             GEMINI_MODEL=get("GEMINI_MODEL", _DEFAULT_GEMINI_MODEL) or _DEFAULT_GEMINI_MODEL,
             WEB_HOST=web_host,
             WEB_PORT=web_port,
+            WEB_TOKEN=web_token,
             BASE_DIR=base,
             DATA_DIR=data_dir,
             BUILTIN_DIR=modules_dir / "builtin",
@@ -195,16 +204,14 @@ class Config:
     # ------------------------------------------------------------------
     # Файловая система
     # ------------------------------------------------------------------
-
     def ensure_dirs(self) -> None:
-        """Идемпотентно создаёт рабочие каталоги (в т.ч. modules/custom для .dlmod/.delmod)."""
+        """Идемпотентно создаёт рабочие каталоги (в т.ч. modules/custom)."""
         for directory in (self.DATA_DIR, self.BUILTIN_DIR, self.CUSTOM_DIR, self.WEB_DIR):
             directory.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
     # Удобные производные значения
     # ------------------------------------------------------------------
-
     @property
     def has_bot_token(self) -> bool:
         """True, если токен пришёл из .env; False — сценарий @BotFather."""
@@ -212,6 +219,7 @@ class Config:
 
     @property
     def dashboard_url(self) -> str:
+        """Адрес без токена — эту строку можно писать в логи/БД."""
         host = f"[{self.WEB_HOST}]" if ":" in self.WEB_HOST else self.WEB_HOST
         return f"http://{host}:{self.WEB_PORT}"
 
@@ -233,9 +241,8 @@ class Config:
             "gemini_model": self.GEMINI_MODEL,
             "web_host": self.WEB_HOST,
             "web_port": self.WEB_PORT,
+            "web_token": mask(self.WEB_TOKEN),
             "dashboard_url": self.dashboard_url,
             "base_dir": str(self.BASE_DIR),
             "db_path": str(self.DB_PATH),
         }
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
-        

@@ -1,27 +1,54 @@
 """Системные команды Celestia.
 
 .ping .dlmod .reload .unload .delmod .modules .prefix .stop
-Все текстовые ответы редактируют исходное сообщение команды.
-.dlmod умеет ставить модуль ответом на .py файл ИЛИ по https-ссылке.
-Модуль защищён от выгрузки и удаления.
-"""
 
+Все текстовые ответы редактируют исходное сообщение команды.
+.modules открывает ту же интерактивную панель, что кнопка «◈ Модули» в .help
+(инлайн-запрос «mods:0»); без помощника — текстовый фолбэк.
+.dlmod умеет ставить модуль ответом на .py файл ИЛИ по https-ссылке.
+
+Безопасность загрузки по ссылке:
+• только https, только порт 443, без логина/пароля в URL;
+• редиректы вручную (allow_redirects=False): каждый хоп проходит check_url;
+• DNS проверяется в момент подключения (_GuardedResolver) — внутренние
+  адреса недоступны, окно для DNS rebinding закрыто;
+• trust_env=False: переменные HTTP(S)_PROXY не могут увести запрос в обход
+  проверок;
+• лимиты 512 КБ (файл) / 2 МБ (ссылка), UTF-8, ast.parse.
+
+Установка атомарна: файл подменяется через os.replace, при отказе загрузчика
+прежняя версия возвращается на место, а рабочий модуль остаётся в памяти.
+
+Помни: ast.parse — проверка синтаксиса, не песочница. Установленный модуль
+исполняется с полными правами процесса; ставь только свой код.
+"""
 from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
+import os
 import random
 import re
 import time
 from pathlib import Path
-from urllib.parse import urlparse, urlunparse
+from typing import Any
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import aiohttp
+from aiohttp.resolver import AbstractResolver
 from pyrogram import Client, raw
 from pyrogram.types import Message
 
 from core.loader import ModuleAPI, ModuleLoadError
-from core.logs import broker, log_event
+from core.logs import log_event
+from core.security import (
+    MAX_REDIRECTS,
+    UnsafeURL,
+    check_url,
+    normalize_prefix,
+    resolve_public,
+)
 
 __module_name__ = "system"
 
@@ -30,8 +57,12 @@ URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
 MAX_MODULE_BYTES = 512 * 1024          # лимит для файла из Telegram
 MAX_URL_BYTES = 2 * 1024 * 1024        # лимит для скачивания по ссылке
-URL_TIMEOUT = 15                       # секунд на весь запрос
+URL_TIMEOUT = 15                       # секунд на всю цепочку редиректов
 URL_CHUNK = 64 * 1024
+REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+
+# Инлайн-запрос интерактивной панели модулей (см. InlineBot._inline_card).
+MODULES_INLINE_QUERY = "mods:0"
 
 # Имена, которые нельзя перекрывать кастомным модулем.
 RESERVED_NAMES = frozenset({"system", "visuals", "__init__"})
@@ -43,10 +74,24 @@ class SourceError(Exception):
     """Понятная ошибка источника модуля — показывается как ui.error."""
 
 
+class _GuardedResolver(AbstractResolver):
+    """Резолвер aiohttp: подключаемся только к проверенным публичным IP."""
+
+    async def resolve(self, host: str, port: int = 0, family: int = 0) -> list[dict[str, Any]]:
+        records = await resolve_public(host, port)
+        if family:
+            filtered = [r for r in records if r["family"] == family]
+            if filtered:
+                records = filtered
+        return records
+
+    async def close(self) -> None:
+        return None
+
+
 # --------------------------------------------------------------------------
 # Хелперы разбора ссылки
 # --------------------------------------------------------------------------
-
 def _find_url(text: str | None) -> str | None:
     """Первая http(s)-ссылка в тексте (для реплая без файла)."""
     if not text:
@@ -58,17 +103,15 @@ def _find_url(text: str | None) -> str | None:
 
 
 def _normalize_url(raw_url: str) -> str:
-    """Только https; страницы GitHub blob/raw → raw.githubusercontent.com."""
+    """Политика безопасности + страницы GitHub blob/raw → raw.githubusercontent.com."""
     url = (raw_url or "").strip().strip("<>")
+    try:
+        check_url(url)
+    except UnsafeURL as exc:
+        raise SourceError(str(exc)) from None
+
     parsed = urlparse(url)
-
-    if parsed.scheme.lower() != "https":
-        raise SourceError("Поддерживаются только https:// ссылки.")
-
-    host = (parsed.netloc or "").lower()
-    if not host:
-        raise SourceError("В ссылке не указан хост.")
-
+    host = (parsed.hostname or "").lower()
     path = parsed.path
 
     if host in {"github.com", "www.github.com"}:
@@ -86,7 +129,12 @@ def _normalize_url(raw_url: str) -> str:
     elif host in {"githubusercontent.com", "www.githubusercontent.com"}:
         host = "raw.githubusercontent.com"
 
-    return urlunparse(("https", host, path, "", parsed.query, ""))
+    final = urlunparse(("https", host, path, "", parsed.query, ""))
+    try:
+        check_url(final)
+    except UnsafeURL as exc:
+        raise SourceError(str(exc)) from None
+    return final
 
 
 def _name_from_url(url: str) -> str:
@@ -114,73 +162,145 @@ def _decode_code(data: bytes, limit: int) -> str:
     code = code.lstrip("\ufeff")  # BOM ломает ast.parse
     if not code.strip():
         raise SourceError("Файл пустой.")
-
     try:
         ast.parse(code)
     except SyntaxError as exc:
-        raise SourceError(
-            f"Это не Python-код (строка {exc.lineno}): {exc.msg}"
-        ) from None
+        raise SourceError(f"Это не Python-код (строка {exc.lineno}): {exc.msg}") from None
     return code
 
 
 async def _download_url(url: str) -> bytes:
-    """Скачивание по ссылке: статус 200, лимит 2 МБ, таймаут 15 с."""
+    """Скачивание: проверка каждого редиректа, публичные IP, лимит 2 МБ."""
     timeout = aiohttp.ClientTimeout(total=URL_TIMEOUT)
+    connector = aiohttp.TCPConnector(
+        resolver=_GuardedResolver(), limit=2, ttl_dns_cache=0
+    )
+    current = url
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, allow_redirects=True, max_redirects=5) as response:
-                if response.status != 200:
-                    raise SourceError(f"Сервер ответил HTTP {response.status}.")
+        async with asyncio.timeout(URL_TIMEOUT):
+            async with aiohttp.ClientSession(
+                timeout=timeout, connector=connector, trust_env=False
+            ) as session:
+                for hop in range(MAX_REDIRECTS + 1):
+                    try:
+                        check_url(current)
+                    except UnsafeURL as exc:
+                        raise SourceError(str(exc)) from None
 
-                declared = response.headers.get("Content-Length")
-                if declared and declared.isdigit() and int(declared) > MAX_URL_BYTES:
-                    raise SourceError("Файл больше 2 МБ (по Content-Length).")
+                    async with session.get(current, allow_redirects=False) as response:
+                        if response.status in REDIRECT_CODES:
+                            location = response.headers.get("Location")
+                            if not location:
+                                raise SourceError(
+                                    f"HTTP {response.status} без заголовка Location.")
+                            if hop >= MAX_REDIRECTS:
+                                raise SourceError(
+                                    f"Слишком много редиректов (больше {MAX_REDIRECTS}).")
+                            current = urljoin(current, location)
+                            continue
 
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in response.content.iter_chunked(URL_CHUNK):
-                    total += len(chunk)
-                    if total > MAX_URL_BYTES:
-                        raise SourceError("Файл больше 2 МБ.")
-                    chunks.append(chunk)
-                return b"".join(chunks)
-    except asyncio.TimeoutError:
+                        if response.status != 200:
+                            raise SourceError(f"Сервер ответил HTTP {response.status}.")
+
+                        declared = response.headers.get("Content-Length")
+                        if declared and declared.isdigit() and int(declared) > MAX_URL_BYTES:
+                            raise SourceError("Файл больше 2 МБ (по Content-Length).")
+
+                        chunks: list[bytes] = []
+                        total = 0
+                        async for chunk in response.content.iter_chunked(URL_CHUNK):
+                            total += len(chunk)
+                            if total > MAX_URL_BYTES:
+                                raise SourceError("Файл больше 2 МБ.")
+                            chunks.append(chunk)
+                        return b"".join(chunks)
+                raise SourceError(f"Слишком много редиректов (больше {MAX_REDIRECTS}).")
+    except TimeoutError:
         raise SourceError(f"Сервер не ответил за {URL_TIMEOUT} секунд.") from None
+    except UnsafeURL as exc:
+        raise SourceError(str(exc)) from None
     except aiohttp.ClientError as exc:
         raise SourceError(f"Сеть недоступна: {type(exc).__name__}") from None
 
 
 async def _install(loader, name: str, code: str) -> tuple[str, str]:
-    """Запись в custom/ → загрузка → БД → LogBroker/веб. Возвращает (name, команды)."""
+    """Атомарная запись в custom/ → загрузка → состояние.
+
+    Возвращает (name, команды). При отказе загрузчика прежний файл
+    возвращается на место, а уже загруженный модуль остаётся работать.
+    """
     target = loader.config.CUSTOM_DIR / f"{name}.py"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(code, encoding="utf-8")
+    tmp = target.with_name(target.name + ".tmp")   # не попадает в glob("*.py")
+
+    previous: bytes | None = None
+    if target.exists():
+        try:
+            previous = target.read_bytes()
+        except OSError:
+            previous = None
+
+    try:
+        tmp.write_text(code, encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        raise SourceError(f"Не удалось записать файл модуля: {exc}") from None
 
     try:
         record = await loader.load_file(target, kind="custom")
     except ModuleLoadError as exc:
-        target.unlink(missing_ok=True)
-        raise SourceError(f"Модуль отклонён [{exc.stage}]: {exc.detail}") from None
+        restored = False
+        if previous is not None:
+            try:
+                tmp.write_bytes(previous)
+                os.replace(tmp, target)
+                restored = True
+            except OSError:
+                restored = False
+        else:
+            target.unlink(missing_ok=True)
+        detail = f"Модуль отклонён [{exc.stage}]: {exc.detail}"
+        if restored:
+            detail += "\nПрежняя версия файла сохранена, рабочий модуль не тронут."
+        raise SourceError(detail) from None
+    finally:
+        tmp.unlink(missing_ok=True)
 
-    await loader.db.set_module_enabled(name, True)
     await loader.push_state()
-    broker.publish({"type": "state", "modules": loader.snapshot(), "ts": time.time()})
-
-    helper = getattr(loader.client, "celestia_helper", None)
-    if helper is not None:
-        try:
-            await helper._push_web_state()
-        except Exception:  # noqa: BLE001 — веб не должен ронять установку
-            pass
-
     return record.name, ", ".join(record.commands) or "—"
+
+
+async def _send_inline_panel(client: Client, message: Message, ui, query: str) -> bool:
+    """Отправляет инлайн-панель помощника и удаляет сообщение команды.
+
+    True — панель ушла; False — помощника нет или инлайн недоступен,
+    вызывающий должен показать текстовый фолбэк.
+    """
+    helper = getattr(client, "celestia_helper", None)
+    if helper is None or not getattr(helper, "username", None):
+        return False
+    try:
+        results = await client.get_inline_bot_results(helper.username, query)
+        if results is None or not getattr(results, "results", None):
+            return False
+        # Без reply_parameters: сообщение команды будет удалено.
+        await ui.safe_send(
+            client.send_inline_bot_result,
+            message.chat.id,
+            results.query_id,
+            results.results[0].id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log_event("DEBUG", f"инлайн-панель {query!r} недоступна: {exc}", source="system")
+        return False
+    await ui.delete_quietly(message)
+    return True
 
 
 # --------------------------------------------------------------------------
 # Команды
 # --------------------------------------------------------------------------
-
 async def setup(api: ModuleAPI) -> None:
     global _api
     _api = api
@@ -199,7 +319,6 @@ async def setup(api: ModuleAPI) -> None:
         ram_line = "н/д"
         try:
             import psutil
-
             proc = psutil.Process()
             ram_mb = proc.memory_info().rss / (1024 * 1024)
             ram_line = f"{ram_mb:.1f} MB"
@@ -223,7 +342,7 @@ async def setup(api: ModuleAPI) -> None:
         reply = message.reply_to_message
         document = getattr(reply, "document", None) if reply else None
 
-        # --- 1. Определяем источник: аргумент-ссылка → ссылка в реплае → файл ---
+        # --- 1. Источник: аргумент-ссылка → ссылка в реплае → файл ---
         raw_url = None
         if args:
             raw_url = args[0] if URL_RE.match(args[0]) else None
@@ -296,7 +415,11 @@ async def setup(api: ModuleAPI) -> None:
             return
 
         async with ui.StatusIndicator(message, "Загрузка модуля") as status:
-            buffer = await client.download_media(reply, in_memory=True)
+            try:
+                buffer = await client.download_media(reply, in_memory=True)
+            except Exception as exc:  # noqa: BLE001
+                await status.finish(ui.error("Скачивание не удалось", ui.esc(str(exc))))
+                return
             if buffer is None:
                 await status.finish(ui.error(
                     "Скачивание не удалось", "Telegram вернул пустой файл."))
@@ -320,13 +443,17 @@ async def setup(api: ModuleAPI) -> None:
         if not args:
             await ui.respond(message, ui.error("Нет имени", "Использование: .reload <имя>"))
             return
+
         name = args[0]
         loader = client.celestia_loader
         async with ui.StatusIndicator(message, f"Перезагрузка {name}") as status:
             try:
                 record = await loader.reload(name)
             except ModuleLoadError as exc:
-                await status.finish(ui.error(f"Сбой [{exc.stage}]", ui.esc(exc.detail)))
+                await status.finish(ui.error(
+                    f"Сбой [{exc.stage}]",
+                    ui.esc(exc.detail) + "\n<i>⊹ прежняя версия модуля не тронута.</i>",
+                ))
                 return
             await status.finish(ui.success(
                 f"Модуль {name} перезагружен",
@@ -339,10 +466,12 @@ async def setup(api: ModuleAPI) -> None:
         if not args:
             await ui.respond(message, ui.error("Нет имени", "Использование: .unload <имя>"))
             return
+
         name = args[0]
         if name == "system":
             await ui.respond(message, ui.error("Защищено", "Системный модуль нельзя выгрузить."))
             return
+
         loader = client.celestia_loader
         ok = await loader.unload(name)
         await loader.push_state()
@@ -393,6 +522,7 @@ async def setup(api: ModuleAPI) -> None:
             except Exception as exc:  # noqa: BLE001
                 log_event("WARNING", f".delmod: выгрузка {name}: {exc}", source="system")
 
+            # forget не вызывает teardown повторно, если модуль уже выгружен
             await loader.forget(name)
             await api.db.delete_module_state(name)
 
@@ -406,33 +536,41 @@ async def setup(api: ModuleAPI) -> None:
                 return
 
             await loader.push_state()
-            broker.publish({"type": "state", "modules": loader.snapshot(), "ts": time.time()})
             log_event("INFO", f"Модуль удалён: {name}", source="system")
-
             detail = "Выгружен, запись в БД и файл удалены." if removed_file \
                 else "Выгружен, запись в БД удалена (файл отсутствовал)."
             await status.finish(ui.success(f"Модуль {name} удалён", detail))
 
-    @api.on_command("modules", "Список модулей и их состояние")
+    @api.on_command("modules", "Интерактивный список модулей (карточки и переключение)")
     async def modules_list(client: Client, message: Message) -> None:
         ui = api.ui
         loader = client.celestia_loader
+
+        # Основной режим: та же панель, что кнопка «◈ Модули» в .help.
+        if await _send_inline_panel(client, message, ui, MODULES_INLINE_QUERY):
+            return
+
+        # Фолбэк: текстовая панель правкой самой команды (её не удаляем).
         snapshot = loader.snapshot()
-        fields = {}
-        for mod in snapshot:
+        fields: dict[str, str] = {}
+        for number, mod in enumerate(snapshot, start=1):
             mark = "🟢" if mod["loaded"] else "🔴"
+            version = str(mod.get("version") or "")
+            ver = f" v{version}" if version else ""
             cmds = ", ".join(c["name"] for c in mod["commands"]) or "—"
-            fields[f"{mark} {mod['name']}"] = cmds
+            fields[f"{number}. {mark} {mod['name']}{ver}"] = cmds
         active = sum(1 for m in snapshot if m["loaded"])
         await ui.respond(message, ui.panel(
             "Модули", fields or {"пусто": "нет модулей"},
-            footer=f"активно {active} из {len(snapshot)}"))
+            footer=f"активно {active} из {len(snapshot)} · помощник недоступен"))
 
     @api.on_command("prefix", "Показать или сменить префикс (1–3 символа)")
     async def prefix_cmd(client: Client, message: Message) -> None:
         ui = api.ui
+        loader = client.celestia_loader
         args = message.command[1:]
         current = await api.db.get_prefix()
+
         if not args:
             await ui.respond(message, ui.panel("Префикс", {
                 "Текущий": current,
@@ -440,20 +578,18 @@ async def setup(api: ModuleAPI) -> None:
             }))
             return
 
-        value = args[0]
-        if not 1 <= len(value) <= 3 or any(ch.isspace() for ch in value):
-            await ui.respond(message, ui.error(
-                "Неверный префикс", "Допустимо 1–3 символа без пробелов."))
+        try:
+            value = normalize_prefix(args[0])
+        except ValueError as exc:
+            await ui.respond(message, ui.error("Неверный префикс", ui.esc(str(exc))))
             return
 
         await api.db.set_setting("prefix", value)
-        broker.publish({"type": "prefix", "prefix": value})
+        await loader.push_state()
         helper = getattr(client, "celestia_helper", None)
         if helper is not None:
-            try:
+            with contextlib.suppress(Exception):
                 await helper._push_web_state()
-            except Exception:  # noqa: BLE001
-                pass
         log_event("INFO", f"Префикс изменён: {value}", source="system")
         await ui.respond(message, ui.success("Префикс обновлён", f"Новый: {ui.esc(value)}"))
 

@@ -1,17 +1,21 @@
 """Фирменный HTML-движок ответов Celestia.
 
-Ключевое изменение: текстовые ответы редактируют ИСХОДНОЕ сообщение команды
-(message.edit_text). Отправка нового сообщения — только безопасный откат.
+Текстовые ответы редактируют ИСХОДНОЕ сообщение команды (message.edit_text).
+Отправка нового сообщения — только безопасный откат.
 StatusIndicator при долгих операциях тоже правит исходное сообщение.
-"""
 
+Обрезка HTML безопасна: считается в UTF-16 code units (как у Telegram),
+не рвёт теги и сущности, закрывает всё, что осталось открытым.
+"""
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import functools
 import html
+import re
 import time
+import traceback
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 from pyrogram import enums
@@ -32,6 +36,10 @@ FIELD = "▸"
 _EDIT_DEAD = ("MESSAGE_ID_INVALID", "MESSAGE_DELETE", "MESSAGE_TOO_OLD",
               "MESSAGE_EDIT_TIME_EXPIRED", "MESSAGE_AUTHOR_REQUIRED")
 
+_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)(?:\s[^<>]*)?(/?)>")
+_TRUNC_NOTE = "\n<i>⊹ обрезано</i>"
+_TRUNC_RESERVE = 128          # запас под хвост-примечание и закрывающие теги
+
 
 def esc(obj: Any) -> str:
     """Экранирование внешнего текста — ОБЯЗАТЕЛЬНО для всего пользовательского."""
@@ -44,10 +52,51 @@ def bar(ratio: float, width: int = 8) -> str:
     return "[" + "█" * filled + "░" * (width - filled) + "]"
 
 
-def _clip(text: str) -> str:
-    if len(text) <= MAX_LEN:
+def _utf16_len(text: str) -> int:
+    """Telegram считает лимит в UTF-16 code units, а не в символах Python."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _open_tags(text: str) -> list[str]:
+    stack: list[str] = []
+    for match in _TAG_RE.finditer(text):
+        closing, tag, self_closing = match.group(1), match.group(2).lower(), match.group(3)
+        if self_closing or tag in {"br", "hr"}:
+            continue
+        if closing:
+            if tag in stack:
+                while stack and stack.pop() != tag:
+                    pass
+        else:
+            stack.append(tag)
+    return stack
+
+
+def _clip(text: str, limit: int = MAX_LEN) -> str:
+    if _utf16_len(text) <= limit:
         return text
-    return text[: MAX_LEN - 24].rstrip() + "\n<i>⊹ обрезано</i>"
+
+    budget = max(0, limit - _TRUNC_RESERVE)
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _utf16_len(text[:mid]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+
+    head = text[:lo]
+    # не оставляем половинку тега
+    if head.rfind("<") > head.rfind(">"):
+        head = head[: head.rfind("<")]
+    # не оставляем половинку HTML-сущности (&amp без ';')
+    amp = head.rfind("&")
+    if amp != -1 and ";" not in head[amp:]:
+        head = head[:amp]
+    head = head.rstrip()
+
+    closers = "".join(f"</{tag}>" for tag in reversed(_open_tags(head)))
+    return head + _TRUNC_NOTE + closers
 
 
 def _card(symbol: str, title: str, detail: str | None = None) -> str:
@@ -71,7 +120,9 @@ def info(title: str, detail: str | None = None) -> str:
 
 def processing(op: str, elapsed: float | None = None) -> str:
     tail = f" · <code>{elapsed:.1f}s</code>" if elapsed is not None else ""
-    return _clip(f"<blockquote><b>{BRAND} {esc(op)}</b>{tail}\n{DETAIL} выполняется…</blockquote>")
+    return _clip(
+        f"<blockquote><b>{BRAND} {esc(op)}</b>{tail}\n{DETAIL} выполняется…</blockquote>"
+    )
 
 
 def panel(
@@ -116,7 +167,11 @@ def _is_dead_edit(exc: BaseException) -> bool:
     return any(marker in text for marker in _EDIT_DEAD)
 
 
-async def edit(message: Message, html_text: str, reply_markup: InlineKeyboardMarkup | None = None) -> Message | None:
+async def edit(
+    message: Message,
+    html_text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Message | None:
     """Правит исходное сообщение команды. MessageNotModified глотается."""
     kwargs: dict[str, Any] = {"text": _clip(html_text), "parse_mode": PARSE_MODE}
     if reply_markup is not None:
@@ -131,7 +186,11 @@ async def edit(message: Message, html_text: str, reply_markup: InlineKeyboardMar
         raise
 
 
-async def reply(message: Message, html_text: str, reply_markup: InlineKeyboardMarkup | None = None) -> Message | None:
+async def reply(
+    message: Message,
+    html_text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Message | None:
     """Ответ новым сообщением (легальный quote=True у Message.reply_text)."""
     return await safe_send(
         message.reply_text,
@@ -142,7 +201,11 @@ async def reply(message: Message, html_text: str, reply_markup: InlineKeyboardMa
     )
 
 
-async def respond(message: Message, html_text: str, reply_markup: InlineKeyboardMarkup | None = None) -> Message | None:
+async def respond(
+    message: Message,
+    html_text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Message | None:
     """Основной путь текстовых команд: edit → при невозможности reply."""
     edited = await edit(message, html_text, reply_markup=reply_markup)
     if edited is not None:
@@ -195,38 +258,45 @@ class StatusIndicator:
             with contextlib.suppress(Exception):
                 await edit(self.message, processing(self.op, elapsed))
 
+    async def _cancel_task(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+
     async def __aenter__(self) -> "StatusIndicator":
         self._started = time.perf_counter()
         self._task = asyncio.create_task(self._loop(), name="celestia-status")
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
-        if self._task is not None:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-        if exc_type is not None and not self._finished:
-            with contextlib.suppress(Exception):
-                await self.finish(error("Сбой операции", esc(str(exc))))
-            return True  # исключение проглатывается, ядро живо
-        return False
+        await self._cancel_task()
+        if exc is None or self._finished:
+            return False
+        # Отмену задачи НЕ глотаем: иначе shutdown повиснет.
+        if isinstance(exc, asyncio.CancelledError):
+            return False
+        log_event("ERROR", f"{self.op}: {exc}", source="ui")
+        log_event("DEBUG", "".join(traceback.format_exception(exc_type, exc, tb)), source="ui")
+        with contextlib.suppress(Exception):
+            await self.finish(error("Сбой операции", esc(str(exc))))
+        return True  # обычное исключение проглатывается, ядро живо
 
-    async def finish(self, html_text: str, reply_markup: InlineKeyboardMarkup | None = None) -> Message | None:
+    async def finish(
+        self,
+        html_text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> Message | None:
         """Финальный ответ: правим то же сообщение; если нельзя — reply."""
         self._finished = True
-        if self._task is not None:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
+        await self._cancel_task()
         return await respond(self.message, html_text, reply_markup=reply_markup)
 
     async def drop(self) -> None:
         """Медиа-сценарий: убрать служебное сообщение после отправки фото."""
         self._finished = True
-        if self._task is not None:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
+        await self._cancel_task()
         await delete_quietly(self.message)
 
 
@@ -240,6 +310,3 @@ def with_status(op: str, delay: float = 1.2) -> Callable:
                 await status.finish(html_text)
         return wrapper
     return decorator
-import sys
-
-ui = sys.modules[__name__]

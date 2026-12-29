@@ -1,4 +1,4 @@
-"""PNG-карточки Celestia (v4.1): 900x420, Pillow в asyncio.to_thread.
+"""PNG-карточки Celestia (v5): 900x420, Pillow в asyncio.to_thread.
 
 Публичное API:
     await render_user_card(user_data: dict, avatar_bytes: bytes | None) -> bytes
@@ -9,16 +9,26 @@ user_data: name, username, id, dc_id, is_premium, is_bot, is_owner, status
 stats:     uptime, ping_ms, modules_active, prefix, version,
            ram_percent, ram_used_mb, cpu_percent, online
 
-Все значения нормализуются здесь: модуль может передать enums.UserStatus,
-строку или None — на карточке всегда читаемый латинский текст.
+Шрифты (шаг 4):
+• поиск НЕ выполняется на импорте — только при первом рисовании, то есть
+  внутри asyncio.to_thread, а не в event loop;
+• первым просматривается assets/fonts/ проекта: положите туда DejaVuSans.ttf
+  и DejaVuSans-Bold.ttf, и кириллица будет работать на любой системе;
+• если настоящего шрифта нет, встроенный фолбэк Pillow не знает кириллицы —
+  имена транслитерируются (Anna вместо ????), а не превращаются в вопросы;
+• если фолбэк bitmap (Pillow без FreeType), якоря ls/lm/mm/rs считаются
+  вручную: такой шрифт понимает только "la".
+
+Фон и звёзды детерминированы, поэтому кэшируются и копируются.
 Никаких Unicode-глифов интерфейса: звёзды/ромбы/маркеры рисуются вектором.
 """
-
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import random
+import threading
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -49,31 +59,58 @@ USER_BG, USER_LINE, USER_TEXT = (22, 28, 44), (51, 65, 85), (148, 163, 184)
 ONLINE_DOT = (34, 197, 94)
 OFFLINE_DOT = (100, 116, 139)
 
-_FONT_DIRS = (
-    Path("C:/Windows/Fonts"),
-    Path("/usr/share/fonts"),
-    Path("/usr/local/share/fonts"),
-    Path("/system/fonts"),
-    Path("/data/data/com.termux/files/usr/share/fonts"),
-    Path(__file__).resolve().parent.parent / "assets" / "fonts",
+_RESAMPLING = getattr(Image, "Resampling", Image)
+_BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def _font_dirs() -> tuple[Path, ...]:
+    dirs = [
+        _BASE_DIR / "assets" / "fonts",       # шрифты проекта — высший приоритет
+        Path("C:/Windows/Fonts"),
+        Path("/usr/share/fonts"),
+        Path("/usr/local/share/fonts"),
+        Path("/system/fonts"),
+        Path("/data/data/com.termux/files/usr/share/fonts"),
+    ]
+    with contextlib.suppress(Exception):
+        dirs.append(Path.home() / ".fonts")
+    return tuple(dirs)
+
+
+# Первыми идут шрифты с кириллицей.
+_REGULAR_NAMES = (
+    "DejaVuSans.ttf", "NotoSans-Regular.ttf", "Roboto-Regular.ttf",
+    "LiberationSans-Regular.ttf", "FreeSans.ttf", "segoeui.ttf", "arial.ttf",
+)
+_BOLD_NAMES = (
+    "DejaVuSans-Bold.ttf", "NotoSans-Bold.ttf", "Roboto-Bold.ttf",
+    "LiberationSans-Bold.ttf", "FreeSansBold.ttf", "segoeuib.ttf", "arialbd.ttf",
 )
 
-_REGULAR_NAMES = ("segoeui.ttf", "DejaVuSans.ttf", "Roboto-Regular.ttf",
-                  "NotoSans-Regular.ttf", "arial.ttf")
-_BOLD_NAMES = ("segoeuib.ttf", "DejaVuSans-Bold.ttf", "Roboto-Bold.ttf",
-               "NotoSans-Bold.ttf", "arialbd.ttf")
+_TRANSLIT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    "і": "i", "ї": "yi", "є": "ye", "ґ": "g",
+}
 
 
 def _find_font(names: Iterable[str]) -> Path | None:
-    wanted = {n.lower() for n in names}
-    for directory in _FONT_DIRS:
-        if not directory.is_dir():
-            continue
+    """Сначала дешёвые прямые попадания, и только потом рекурсивный обход."""
+    dirs = _font_dirs()
+    for directory in dirs:
         for name in names:
             direct = directory / name
-            if direct.is_file():
-                return direct
+            with contextlib.suppress(OSError):
+                if direct.is_file():
+                    return direct
+    wanted = {n.lower() for n in names}
+    for directory in dirs:
         try:
+            if not directory.is_dir():
+                continue
             for path in directory.rglob("*.ttf"):
                 if path.name.lower() in wanted:
                     return path
@@ -82,54 +119,165 @@ def _find_font(names: Iterable[str]) -> Path | None:
     return None
 
 
+def _warn_no_fonts() -> None:
+    try:
+        from core.logs import log_event
+        log_event(
+            "WARNING",
+            "Шрифты не найдены: карточки используют встроенный фолбэк "
+            "(кириллица транслитерируется). Положи DejaVuSans.ttf и "
+            "DejaVuSans-Bold.ttf в assets/fonts/ — см. assets/fonts/README.md",
+            source="renderer",
+        )
+    except Exception:  # noqa: BLE001 — renderer работает и без ядра
+        pass
+
+
 class _Fonts:
-    """Ленивый кэш шрифтов; fallback на load_default без падения."""
+    """Ленивый потокобезопасный кэш шрифтов."""
 
     def __init__(self) -> None:
-        self.regular_path = _find_font(_REGULAR_NAMES)
-        self.bold_path = _find_font(_BOLD_NAMES) or self.regular_path
+        self._lock = threading.Lock()
+        self._resolved = False
+        self.regular_path: Path | None = None
+        self.bold_path: Path | None = None
+        self._fallback_truetype = False
         self._cache: dict[tuple[int, bool], Any] = {}
+
+    def _resolve(self) -> None:
+        if self._resolved:
+            return
+        with self._lock:
+            if self._resolved:
+                return
+            self.regular_path = _find_font(_REGULAR_NAMES)
+            self.bold_path = _find_font(_BOLD_NAMES) or self.regular_path
+            if self.regular_path is None:
+                try:
+                    probe = ImageFont.load_default(size=20)
+                except TypeError:
+                    probe = ImageFont.load_default()
+                self._fallback_truetype = isinstance(probe, ImageFont.FreeTypeFont)
+                _warn_no_fonts()
+            self._resolved = True
 
     @property
     def truetype(self) -> bool:
-        return self.regular_path is not None
+        """FreeType-шрифт: можно пользоваться якорями draw.text."""
+        self._resolve()
+        return self.regular_path is not None or self._fallback_truetype
+
+    @property
+    def limited(self) -> bool:
+        """Нет настоящего шрифта → кириллицы нет, нужна транслитерация."""
+        self._resolve()
+        return self.regular_path is None
 
     def get(self, size: int, bold: bool = False) -> Any:
+        self._resolve()
         key = (size, bold)
-        cached = self._cache.get(key)
-        if cached is not None:
-            return cached
-        path = self.bold_path if bold else self.regular_path
-        font = None
-        if path is not None:
-            try:
-                font = ImageFont.truetype(str(path), size)
-            except Exception:  # noqa: BLE001
-                font = None
-        if font is None:
-            try:
-                font = ImageFont.load_default(size=size)
-            except TypeError:
-                font = ImageFont.load_default()
-        self._cache[key] = font
-        return font
+        font = self._cache.get(key)
+        if font is not None:
+            return font
+        with self._lock:
+            font = self._cache.get(key)
+            if font is not None:
+                return font
+            path = self.bold_path if bold else self.regular_path
+            if path is not None:
+                try:
+                    font = ImageFont.truetype(str(path), size)
+                except Exception:  # noqa: BLE001 — битый файл шрифта
+                    font = None
+            if font is None:
+                try:
+                    font = ImageFont.load_default(size=size)
+                except TypeError:
+                    font = ImageFont.load_default()
+            self._cache[key] = font
+            return font
+
+    def report(self) -> dict[str, Any]:
+        self._resolve()
+        return {
+            "regular": str(self.regular_path) if self.regular_path else None,
+            "bold": str(self.bold_path) if self.bold_path else None,
+            "truetype": self.truetype,
+            "limited": self.limited,
+        }
 
 
 FONTS = _Fonts()
 
 
 def _sanitize(text: Any) -> str:
-    """Для bitmap-фолбэка: только latin-1, чтобы не ловить UnicodeEncodeError."""
+    """Фолбэк без кириллицы: транслитерация вместо '?'."""
     text = "" if text is None else str(text)
-    if FONTS.truetype:
+    if not FONTS.limited:
         return text
-    return text.encode("latin-1", "replace").decode("latin-1")
+    out: list[str] = []
+    for ch in text:
+        low = ch.lower()
+        if low in _TRANSLIT:
+            piece = _TRANSLIT[low]
+            if ch.isupper() and piece:
+                piece = piece[0].upper() + piece[1:]
+            out.append(piece)
+        else:
+            out.append(ch)
+    return "".join(out).encode("latin-1", "replace").decode("latin-1")
+
+
+def _metrics(font: Any) -> tuple[int, int]:
+    try:
+        return font.getmetrics()
+    except AttributeError:
+        size = int(getattr(font, "size", 12) or 12)
+        return size, max(2, size // 4)
 
 
 def _text(draw: ImageDraw.ImageDraw, xy: tuple[float, float], value: Any,
           size: int, fill: tuple[int, int, int], bold: bool = False,
           anchor: str = "ls") -> None:
-    draw.text(xy, _sanitize(value), font=FONTS.get(size, bold), fill=fill, anchor=anchor)
+    text = _sanitize(value)
+    if not text:
+        return
+    font = FONTS.get(size, bold)
+    if FONTS.truetype:
+        draw.text(xy, text, font=font, fill=fill, anchor=anchor)
+        return
+
+    # Bitmap-фолбэк понимает только anchor="la" — считаем смещение сами.
+    x, y = float(xy[0]), float(xy[1])
+    try:
+        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+    except Exception:  # noqa: BLE001
+        width, height = font.getsize(text)
+        left, top, right, bottom = 0, 0, width, height
+    width, height = right - left, bottom - top
+    ha = anchor[0] if anchor else "l"
+    va = anchor[1] if len(anchor) > 1 else "a"
+    ascent, descent = _metrics(font)
+
+    if ha == "m":
+        x -= left + width / 2
+    elif ha == "r":
+        x -= left + width
+    else:
+        x -= left
+
+    if va == "s":
+        y -= ascent
+    elif va == "m":
+        y -= (top + bottom) / 2
+    elif va == "t":
+        y -= top
+    elif va == "b":
+        y -= bottom
+    elif va == "d":
+        y -= ascent + descent
+
+    draw.text((x, y), text, font=font, fill=fill)
 
 
 def _width(value: Any, size: int, bold: bool = False) -> float:
@@ -153,16 +301,12 @@ def _fit(value: Any, size: int, max_w: float, bold: bool = False) -> str:
 
 
 def _baseline_y(font: Any, top: float) -> float:
-    """Единая baseline для колонок: top + ascent из getmetrics."""
-    try:
-        ascent, _descent = font.getmetrics()
-    except AttributeError:
-        ascent = getattr(font, "size", 12)
+    ascent, _descent = _metrics(font)
     return top + ascent
 
 
 def _lerp(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tuple[int, int, int]:
-    return tuple(int(round(x + (y - x) * t)) for x, y in zip(a, b))
+    return tuple(int(round(x + (y - x) * t)) for x, y in zip(a, b))  # type: ignore[return-value]
 
 
 def _background() -> Image.Image:
@@ -215,6 +359,21 @@ def _stars(img: Image.Image, keep_out: list[tuple[int, int, int, int]],
             draw.ellipse([x - r, y - r, x + r, y + r], fill=(200, 216, 255, alpha))
         placed += 1
     img.paste(Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB"), (0, 0))
+
+
+_BASE_CACHE: dict[str, Image.Image] = {}
+_BASE_LOCK = threading.Lock()
+
+
+def _base(kind: str, keep_out: list[tuple[int, int, int, int]]) -> Image.Image:
+    """Градиент + звёзды одинаковы между вызовами — считаем один раз."""
+    with _BASE_LOCK:
+        cached = _BASE_CACHE.get(kind)
+        if cached is None:
+            cached = _background()
+            _stars(cached, keep_out)
+            _BASE_CACHE[kind] = cached
+        return cached.copy()
 
 
 def _bento(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int],
@@ -284,7 +443,7 @@ def _avatar(img: Image.Image, avatar_bytes: bytes | None,
             left = (photo.width - side) // 2
             top = (photo.height - side) // 2
             photo = photo.crop((left, top, left + side, top + side))
-            tile = photo.resize(size, Image.LANCZOS)
+            tile = photo.resize(size, _RESAMPLING.LANCZOS)
         except Exception:  # noqa: BLE001 — битые байты не роняют карточку
             tile = Image.new("RGB", size, (18, 24, 40))
     else:
@@ -306,7 +465,6 @@ def _png(img: Image.Image) -> bytes:
 # --------------------------------------------------------------------------
 # Нормализация значений
 # --------------------------------------------------------------------------
-
 _STATUS_LABELS = {
     "online": "Online",
     "offline": "Offline",
@@ -318,11 +476,7 @@ _STATUS_LABELS = {
 
 
 def status_label(status: Any, is_bot: bool = False) -> str:
-    """enums.UserStatus | str | None -> читаемая латинская подпись.
-
-    Kurigram отдаёт UserStatus со строковыми значениями ('online', 'last_week'),
-    у ботов поле status = None. Сырой 'UserStatus.ONLINE' на карточку не попадает.
-    """
+    """enums.UserStatus | str | None -> читаемая латинская подпись."""
     if is_bot:
         return "Bot"
     if status is None:
@@ -355,7 +509,6 @@ def _initials(name: str) -> str:
 # --------------------------------------------------------------------------
 # Карточка пользователя
 # --------------------------------------------------------------------------
-
 def _render_user_sync(user_data: dict[str, Any], avatar_bytes: bytes | None) -> bytes:
     name = _dash(user_data.get("name"))
     username = user_data.get("username")
@@ -366,36 +519,37 @@ def _render_user_sync(user_data: dict[str, Any], avatar_bytes: bytes | None) -> 
     status_text = status_label(user_data.get("status"), is_bot=is_bot)
     online = status_text == "Online"
 
-    img = _background()
-    _stars(img, keep_out=[(24, 24, 620, 200), (24, 210, 876, 400)])
+    img = _base("user", [(24, 24, 620, 200), (24, 210, 876, 400)])
     draw = ImageDraw.Draw(img)
 
     # --- шапка ---
     _star4(draw, 40, 46, 9, ACCENT)
     _text(draw, (58, 46), "CELESTIA", 15, TEXT_DIM, bold=True, anchor="lm")
-    _text(draw, (58 + _width("CELESTIA", 15, True) + 12, 46), "/ PROFILE", 15, TEXT_FAINT, anchor="lm")
+    _text(draw, (58 + _width("CELESTIA", 15, True) + 12, 46), "/ PROFILE",
+          15, TEXT_FAINT, anchor="lm")
 
     badge_right = W - 32
     if is_owner:
-        badge_right = _badge(draw, badge_right, 46, "OWNER", OWNER_BG, OWNER_LINE, OWNER_TEXT, star=True) - 8
+        badge_right = _badge(draw, badge_right, 46, "OWNER",
+                             OWNER_BG, OWNER_LINE, OWNER_TEXT, star=True) - 8
     elif is_bot:
         badge_right = _badge(draw, badge_right, 46, "BOT", BOT_BG, BOT_LINE, BOT_TEXT) - 8
     elif is_premium:
-        badge_right = _badge(draw, badge_right, 46, "PREMIUM", PREMIUM_BG, PREMIUM_LINE, PREMIUM_TEXT) - 8
+        badge_right = _badge(draw, badge_right, 46, "PREMIUM",
+                             PREMIUM_BG, PREMIUM_LINE, PREMIUM_TEXT) - 8
     else:
         badge_right = _badge(draw, badge_right, 46, "USER", USER_BG, USER_LINE, USER_TEXT) - 8
 
     # --- аватар + имя ---
     _avatar(img, avatar_bytes, (32, 78, 158, 204), _initials(name))
     draw = ImageDraw.Draw(img)
-
     name_x = 180
     name_max = max(120, badge_right - name_x - 8)
-    _text(draw, (name_x, 118), _fit(name, 30, name_max, True), 30, TEXT_MAIN, bold=True, anchor="ls")
+    _text(draw, (name_x, 118), _fit(name, 30, name_max, True), 30, TEXT_MAIN,
+          bold=True, anchor="ls")
     _text(draw, (name_x, 148), _fit(username_text, 17, 320), 17, CYAN, anchor="ls")
 
-    dot_x = name_x + 4
-    dot_y = 176
+    dot_x, dot_y = name_x + 4, 176
     dot_color = ONLINE_DOT if online else OFFLINE_DOT
     draw.ellipse([dot_x - 4, dot_y - 4, dot_x + 4, dot_y + 4], fill=dot_color)
     _text(draw, (dot_x + 14, dot_y), _fit(status_text, 15, 300), 15, TEXT_DIM, anchor="lm")
@@ -404,8 +558,10 @@ def _render_user_sync(user_data: dict[str, Any], avatar_bytes: bytes | None) -> 
     cells = [
         ("ID", _dash(user_data.get("id")), TEXT_MAIN),
         ("DC", _dash(user_data.get("dc_id")), TEXT_MAIN),
-        ("Type", "Owner" if is_owner else ("Bot" if is_bot else ("Premium" if is_premium else "User")),
-         OWNER_TEXT if is_owner else (BOT_TEXT if is_bot else (PREMIUM_TEXT if is_premium else TEXT_MAIN))),
+        ("Type",
+         "Owner" if is_owner else ("Bot" if is_bot else ("Premium" if is_premium else "User")),
+         OWNER_TEXT if is_owner else (BOT_TEXT if is_bot else
+                                      (PREMIUM_TEXT if is_premium else TEXT_MAIN))),
         ("Status", status_text, ONLINE_DOT if online else TEXT_MAIN),
     ]
     grid_x0, grid_y0 = 32, 226
@@ -424,7 +580,8 @@ def _render_user_sync(user_data: dict[str, Any], avatar_bytes: bytes | None) -> 
         value_max = cell_w - 32 - 24 - _width(label, 15) - 24
         value_font = FONTS.get(value_size, True)
         _text(draw, (x1 - 24, _baseline_y(value_font, cy - 12)),
-              _fit(value, value_size, value_max, True), value_size, color, bold=True, anchor="rs")
+              _fit(value, value_size, value_max, True), value_size, color,
+              bold=True, anchor="rs")
 
     _text(draw, (W - 32, H - 18), "Celestia userbot", 12, TEXT_FAINT, anchor="rs")
     return _png(img)
@@ -437,7 +594,6 @@ async def render_user_card(user_data: dict[str, Any], avatar_bytes: bytes | None
 # --------------------------------------------------------------------------
 # Системная карточка
 # --------------------------------------------------------------------------
-
 def _render_system_sync(stats: dict[str, Any]) -> bytes:
     online = bool(stats.get("online", True))
     version = _dash(stats.get("version"))
@@ -450,18 +606,21 @@ def _render_system_sync(stats: dict[str, Any]) -> bytes:
     ram_used_mb = float(stats.get("ram_used_mb") or 0.0)
     cpu_percent = float(stats.get("cpu_percent") or 0.0)
 
-    img = _background()
-    _stars(img, keep_out=[(24, 24, 700, 190), (24, 200, 876, 400)])
+    img = _base("system", [(24, 24, 700, 190), (24, 200, 876, 400)])
     draw = ImageDraw.Draw(img)
 
     _star4(draw, 40, 46, 9, ACCENT)
     _text(draw, (58, 46), "CELESTIA", 15, TEXT_DIM, bold=True, anchor="lm")
-    _text(draw, (58 + _width("CELESTIA", 15, True) + 12, 46), "/ SYSTEM", 15, TEXT_FAINT, anchor="lm")
+    _text(draw, (58 + _width("CELESTIA", 15, True) + 12, 46), "/ SYSTEM",
+          15, TEXT_FAINT, anchor="lm")
 
     right = W - 32
-    state_bg, state_line, state_fg = ((12, 38, 26), (34, 197, 94), (74, 222, 128)) if online \
+    state_bg, state_line, state_fg = (
+        ((12, 38, 26), (34, 197, 94), (74, 222, 128)) if online
         else ((44, 20, 24), (239, 68, 68), (252, 165, 165))
-    right = _badge(draw, right, 46, "ONLINE" if online else "OFFLINE", state_bg, state_line, state_fg) - 8
+    )
+    right = _badge(draw, right, 46, "ONLINE" if online else "OFFLINE",
+                   state_bg, state_line, state_fg) - 8
     _badge(draw, right, 46, f"v{version}", USER_BG, USER_LINE, USER_TEXT)
 
     # --- верхний ряд: Uptime / Ping / Modules ---
@@ -474,7 +633,8 @@ def _render_system_sync(stats: dict[str, Any]) -> bytes:
         _bento(draw, (cx0, y0, cx1, cy1))
         _marker(draw, cx0 + 18, y0 + 28, ACCENT)
         _text(draw, (cx0 + 32, y0 + 34), label, 14, TEXT_DIM, anchor="ls")
-        _text(draw, (cx1 - 24, y0 + 70), _fit(value, 26, cell_w - 48, True), 26, TEXT_MAIN, bold=True, anchor="rs")
+        _text(draw, (cx1 - 24, y0 + 70), _fit(value, 26, cell_w - 48, True),
+              26, TEXT_MAIN, bold=True, anchor="rs")
 
     # --- префикс мини-бейдж ---
     px0, py0 = 32, 186
@@ -486,7 +646,8 @@ def _render_system_sync(stats: dict[str, Any]) -> bytes:
     _text(draw, (px0 + pw + 12, py0 + 15), "command prefix", 13, TEXT_FAINT, anchor="lm")
 
     # --- шкалы RAM / CPU ---
-    bars = (("RAM", ram_percent, f"{ram_used_mb:.0f} MB"), ("CPU", cpu_percent, f"{cpu_percent:.0f}%"))
+    bars = (("RAM", ram_percent, f"{ram_used_mb:.0f} MB"),
+            ("CPU", cpu_percent, f"{cpu_percent:.0f}%"))
     by0 = 240
     for index, (label, percent, value) in enumerate(bars):
         y = by0 + index * 74

@@ -1,15 +1,18 @@
 # Секреты и сессии (НИКОГДА не коммитить!)
 .env
+.env.*
+!.env.example
 *.session
 *.session-journal
-tdata/
-temp_telethon*
+*.session*
 
-# База данных и локальные файлы
-data/*.db
-data/*.db-wal
-data/*.db-shm
+# Runtime-состояние: БД, сессии, загрузки
+data/
+!data/.gitkeep
 *.log
+
+# Временные файлы установки модулей (.dlmod)
+*.py.tmp
 
 # Виртуальное окружение и кэш Python
 venv/
@@ -24,6 +27,10 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
-# Локальная документация и контекст для нейросетей
+# Локальные заметки и контекст для нейросетей
 /PROJECT_CONTEXT.md
 /MODULES_GUIDE.md
+
+# Код, установленный через .dlmod — раскомментируй, если не хочешь версионировать
+modules/custom/*.py
+!modules/custom/__init__.py
