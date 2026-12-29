@@ -58,7 +58,6 @@
 
 - **Python 3.11+**
 - Git
-- Токен Telegram-бота от [@BotFather](https://t.me/BotFather)
 - API ID и API Hash с [my.telegram.org](https://my.telegram.org)
 
 ### Windows
