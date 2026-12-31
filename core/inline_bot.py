@@ -1,25 +1,3 @@
-"""InlineBot Celestia: меню владельца, модули, префикс, логи + хуки модулей.
-
-Безопасность (шаг 2):
-• проверка владельца — ПЕРВОЙ строкой в callback, до хуков модулей;
-• весь внешний текст проходит через ui.esc;
-• префикс валидируется общим normalize_prefix.
-
-Шаг 3:
-• реестры хуков берутся у загрузчика ПО ССЫЛКЕ: api.on_inline/on_callback
-  работают и до старта помощника, и при горячей перезагрузке модуля;
-• маршруты самой панели защищены от перекрытия.
-
-Список модулей:
-• нумерация сквозная и позиционная: стр. 2 начинается с 7;
-• одна кнопка на модуль: «имя ℹ (N)» → карточка модуля;
-• переключение модуля ТОЛЬКО из карточки — в списке кнопок вкл/выкл нет;
-• в callback_data всегда ИМЯ модуля, не номер: на устаревшей панели
-  (нумерация сдвинулась после установки модуля) действие не уедет на соседа.
-
-Служебные inline-запросы: «mods:0», «menu:main», «logs:0», «pref:menu»,
-«info:<имя>» — их использует команда .modules и любые внешние вызовы.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -123,6 +101,7 @@ class InlineBot:
             workdir=str(config.DATA_DIR),
             parse_mode=enums.ParseMode.DISABLED,
             sleep_threshold=30,
+            proxy=config.PROXY,          # тот же прокси, что у юзербота
         )
         self.username: str | None = None
 
@@ -207,12 +186,14 @@ class InlineBot:
         active = sum(1 for m in modules if m["loaded"])
         uptime = _fmt_uptime(time.time() - self.started_at)
         hooks = len(self.inline_handlers) + len(self.callback_handlers)
+        proxy_line = "включён" if getattr(self.config, "proxy_enabled", False) else "нет"
         text = (
             f"<blockquote><b>✦ {APP_NAME} v{esc(__version__)}</b>\n"
             f"▸ Статус: <code>{STATUS_TEXT}</code>\n"
             f"▸ Аптайм: <code>{esc(uptime)}</code>\n"
             f"▸ Модули: <code>{active}/{len(modules)}</code>\n"
             f"▸ Префикс: <code>{esc(prefix)}</code>\n"
+            f"▸ Прокси: <code>{proxy_line}</code>\n"
             f"▸ Хуки: <code>{hooks}</code>\n"
             f"<i>⊹ {SYNC_TEXT}</i></blockquote>"
         )
@@ -274,7 +255,7 @@ class InlineBot:
         if page < pages - 1:
             nav.append(InlineKeyboardButton("→", callback_data=f"mods:{page + 1}"))
         rows.append(nav)
-        lines.append(f"<i>⊹ нажми на модуль, чтобы открыть карточку и переключить его</i>")
+        lines.append("<i>⊹ нажми на модуль, чтобы открыть карточку и переключить его</i>")
         lines.append(f"<i>⊹ {SYNC_TEXT}</i></blockquote>")
         return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -375,12 +356,7 @@ class InlineBot:
     async def _inline_card(
         self, raw: str
     ) -> tuple[str, InlineKeyboardMarkup, str] | None:
-        """Карточка по служебному запросу: mods:0 / menu:main / logs:0 / pref:menu / info:name.
-
-        Команда .modules шлёт «mods:0» и получает ровно ту же панель,
-        что кнопка «◈ Модули» в .help. Префиксы заняты ядром, модуль
-        их перехватить не может (см. RESERVED_HOOK_PREFIXES в загрузчике).
-        """
+        """Карточка по служебному запросу: mods:0 / menu:main / logs:0 / pref:menu / info:name."""
         head, _sep, rest = (raw or "").partition(":")
         head = head.strip().lower()
         rest = rest.strip()

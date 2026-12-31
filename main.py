@@ -1,11 +1,3 @@
-"""Celestia · точка входа.
-
-Один event loop: юзербот + инлайн-бот + Dashboard + heartbeat.
-Порядок останова: dashboard → helper → loader → client → flush логов → db.
-Уведомление о запуске в «Избранное» НЕ отправляется — только консоль.
-
-Отказ помощника или Dashboard никогда не роняет юзербот.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -26,6 +18,7 @@ from core.logs import console_line, detach_logging, flush_logs, log_event, setup
 from core.web import Dashboard
 
 HEARTBEAT_INTERVAL = 300.0
+PROXY_CHECK_TIMEOUT = 3.0
 
 
 class Runtime:
@@ -64,6 +57,33 @@ async def _heartbeat(db: Database, runtime: Runtime) -> None:
             await asyncio.wait_for(runtime.stop_event.wait(), timeout=HEARTBEAT_INTERVAL)
 
 
+async def _check_proxy(cfg: Config) -> None:
+    """TCP-проба прокси до старта клиента: понятный WARNING вместо зависания.
+
+    Только TCP-соединение, без SOCKS-рукопожатия: проверяем, что порт слушает.
+    Неудача не прерывает запуск — прокси может подняться позже.
+    """
+    if not cfg.PROXY:
+        return
+    host = cfg.PROXY["hostname"]
+    port = int(cfg.PROXY["port"])
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=PROXY_CHECK_TIMEOUT
+        )
+    except Exception as exc:  # noqa: BLE001
+        log_event(
+            "WARNING",
+            f"Прокси {cfg.proxy_label} недоступен: {type(exc).__name__}. "
+            f"Проверь, что клиент запущен и порт верный — Telegram может не подключиться.",
+            source="core",
+        )
+        return
+    writer.close()
+    with contextlib.suppress(Exception):
+        await writer.wait_closed()
+
+
 def _is_token_error(exc: BaseException) -> bool:
     """Похоже ли падение помощника на негодный/отозванный токен."""
     if type(exc).__name__ in {
@@ -90,6 +110,7 @@ async def run() -> None:
         workdir=str(cfg.DATA_DIR),
         parse_mode=enums.ParseMode.DISABLED,        # HTML задаём точечно в ui
         sleep_threshold=30,
+        proxy=cfg.PROXY,                            # None = прямое соединение
     )
 
     loader: ModuleLoader | None = None
@@ -103,6 +124,7 @@ async def run() -> None:
         setup_logging(db)
         _install_signal_handlers(runtime)
 
+        await _check_proxy(cfg)
         await client.start()
         me = await client.get_me()
         await db.set_setting("owner_id", str(me.id))
@@ -173,6 +195,7 @@ async def run() -> None:
 
         log_event("INFO", f"{APP_NAME} v{__version__} · ядро запущено", source="core")
         log_event("INFO", f"Аккаунт: {account} (id {me.id})", source="core")
+        log_event("INFO", f"Прокси: {cfg.proxy_label}", source="core")
         log_event("INFO", f"Помощник: {helper_line}", source="core")
         log_event("INFO", f"Dashboard: {cfg.dashboard_url}", source="core")
         log_event("INFO", f"Префикс: {prefix} · Модули: {modules_line}", source="core")

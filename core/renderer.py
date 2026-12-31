@@ -1,27 +1,3 @@
-"""PNG-карточки Celestia (v5): 900x420, Pillow в asyncio.to_thread.
-
-Публичное API:
-    await render_user_card(user_data: dict, avatar_bytes: bytes | None) -> bytes
-    await render_system_card(stats: dict) -> bytes
-    status_label(status, is_bot=False) -> str
-
-user_data: name, username, id, dc_id, is_premium, is_bot, is_owner, status
-stats:     uptime, ping_ms, modules_active, prefix, version,
-           ram_percent, ram_used_mb, cpu_percent, online
-
-Шрифты (шаг 4):
-• поиск НЕ выполняется на импорте — только при первом рисовании, то есть
-  внутри asyncio.to_thread, а не в event loop;
-• первым просматривается assets/fonts/ проекта: положите туда DejaVuSans.ttf
-  и DejaVuSans-Bold.ttf, и кириллица будет работать на любой системе;
-• если настоящего шрифта нет, встроенный фолбэк Pillow не знает кириллицы —
-  имена транслитерируются (Anna вместо ????), а не превращаются в вопросы;
-• если фолбэк bitmap (Pillow без FreeType), якоря ls/lm/mm/rs считаются
-  вручную: такой шрифт понимает только "la".
-
-Фон и звёзды детерминированы, поэтому кэшируются и копируются.
-Никаких Unicode-глифов интерфейса: звёзды/ромбы/маркеры рисуются вектором.
-"""
 from __future__ import annotations
 
 import asyncio

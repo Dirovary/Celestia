@@ -1,28 +1,3 @@
-"""Конфигурация Celestia: .env + пути проекта.
-
-Ядро знает только про себя: Telegram, Dashboard, пути. Настройки модулей
-(ключи провайдеров, имена моделей, лимиты) здесь НЕ объявляются — они живут
-в .env и читаются модулем через api.env(...) с пространством имён:
-
-    модуль ai      → AI_GROQ_API_KEY      → SHARED_GROQ_API_KEY      → default
-    модуль weather → WEATHER_API_KEY      → SHARED_API_KEY           → default
-
-Значения берутся из снимка, сделанного при старте (os.environ поверх .env),
-поэтому правка .env требует перезапуска — поведение предсказуемое.
-
-Контракт для main.py:
-    cfg = Config.load()      # classmethod, читает .env и переменные окружения
-    cfg.ensure_dirs()        # создаёт data/, modules/builtin/, modules/custom/, web/
-
-BOT_TOKEN опционален: пустое значение — штатный сценарий, при котором
-core/bot_setup.py создаёт помощника через @BotFather и кладёт токен в БД.
-Пустой BOT_TOKEN НЕ ошибка конфигурации, а битый — ошибка.
-
-WEB_TOKEN опционален: пусто → Dashboard сгенерирует токен сам и сохранит
-в settings.web_token. Заданный вручную короче 16 символов — ошибка.
-
-Всё через pathlib, без Windows-специфики: работает и в Termux.
-"""
 from __future__ import annotations
 
 import os
@@ -30,7 +5,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping
+from typing import Any, Mapping
+from urllib.parse import unquote, urlsplit
 
 try:  # python-dotenv есть в requirements, но модуль остаётся рабочим и без него
     from dotenv import dotenv_values
@@ -57,6 +33,15 @@ _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
 # Dashboard слушает только локаль — публичный бинд запрещён by design.
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+# Схемы прокси, которые понимает Pyrogram/kurigram.
+# socks5h — то же, что socks5: DNS резолвит прокси (у Pyrogram rdns включён).
+_PROXY_SCHEMES = {
+    "socks5": "socks5",
+    "socks5h": "socks5",
+    "socks4": "socks4",
+    "http": "http",
+}
 
 
 def _clean(value: str | None) -> str:
@@ -133,12 +118,64 @@ def _url(host: str, port: int) -> str:
     return f"http://{host_part}:{port}"
 
 
+def _parse_proxy(raw: str) -> dict[str, Any] | None:
+    """PROXY_URL → dict для pyrogram.Client(proxy=...).
+
+    Формат: scheme://[user:pass@]host:port
+    Без схемы ('127.0.0.1:1080') подразумевается socks5 — самый частый случай.
+    Пустая строка → None (прямое соединение).
+    """
+    value = _clean(raw)
+    if not value:
+        return None
+
+    if "://" not in value:
+        value = "socks5://" + value
+
+    parts = urlsplit(value)
+    scheme = _PROXY_SCHEMES.get(parts.scheme.lower())
+    if scheme is None:
+        raise ValueError(
+            f"PROXY_URL: схема {parts.scheme!r} не поддерживается. "
+            f"Допустимы socks5://, socks4://, http://. "
+            f"MTProto-прокси Telegram Pyrogram не умеет — нужен SOCKS5 или HTTP порт"
+        )
+
+    host = parts.hostname
+    if not host:
+        raise ValueError("PROXY_URL: не указан хост прокси")
+
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("PROXY_URL: некорректный порт") from None
+    if port is None:
+        raise ValueError("PROXY_URL: укажи порт, например socks5://127.0.0.1:1080")
+    if not 1 <= port <= 65535:
+        raise ValueError(f"PROXY_URL: порт {port} вне диапазона 1..65535")
+
+    if parts.path not in ("", "/"):
+        raise ValueError("PROXY_URL: адрес прокси не должен содержать путь")
+    if parts.query or parts.fragment:
+        raise ValueError(
+            "PROXY_URL: адрес прокси не должен содержать ? или # "
+            "(ссылка вида t.me/proxy?server=… — это MTProto, он не поддерживается)"
+        )
+
+    proxy: dict[str, Any] = {"scheme": scheme, "hostname": host, "port": port}
+    if parts.username:
+        proxy["username"] = unquote(parts.username)
+    if parts.password:
+        proxy["password"] = unquote(parts.password)
+    return proxy
+
+
 @dataclass(frozen=True)
 class ModuleConfig:
     """Ограниченный срез конфига для модулей: пути и адрес Dashboard.
 
-    Секретов ядра (API_HASH, SESSION_STRING, BOT_TOKEN, WEB_TOKEN) здесь нет.
-    Настройки самого модуля читаются через api.env(...).
+    Секретов ядра (API_HASH, SESSION_STRING, BOT_TOKEN, WEB_TOKEN, прокси
+    с логином/паролем) здесь нет. Настройки модуля — через api.env(...).
     """
 
     BASE_DIR: Path
@@ -163,6 +200,9 @@ class Config:
     API_HASH: str = field(default="", repr=False)
     BOT_TOKEN: str = field(default="", repr=False)      # пусто → @BotFather
     SESSION_STRING: str = field(default="", repr=False)  # пусто → файл сессии
+
+    # --- Прокси (None = прямое соединение) ---
+    PROXY: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     # --- Dashboard ---
     WEB_HOST: str = "127.0.0.1"
@@ -239,6 +279,18 @@ class Config:
         if web_token and any(ch.isspace() for ch in web_token):
             problems.append("WEB_TOKEN не должен содержать пробелов")
 
+        proxy: dict[str, Any] | None = None
+        try:
+            proxy = _parse_proxy(get("PROXY_URL"))
+        except ValueError as exc:
+            problems.append(str(exc))
+
+        if proxy and proxy["port"] == web_port and proxy["hostname"] in _LOCAL_HOSTS:
+            problems.append(
+                f"PROXY_URL и WEB_PORT используют один порт {web_port} — "
+                f"смени WEB_PORT (например, 8090)"
+            )
+
         if problems:
             raise ConfigError(
                 "Ошибка конфигурации (.env):\n  - " + "\n  - ".join(problems)
@@ -251,6 +303,7 @@ class Config:
             API_HASH=api_hash,
             BOT_TOKEN=bot_token,
             SESSION_STRING=session_string,
+            PROXY=proxy,
             WEB_HOST=web_host,
             WEB_PORT=web_port,
             WEB_TOKEN=web_token,
@@ -286,8 +339,8 @@ class Config:
         """Настройка модуля: <MODULE>_<KEY> → SHARED_<KEY> → default.
 
         Пустое значение считается «не задано». Ключи ядра (API_HASH,
-        SESSION_STRING, BOT_TOKEN, WEB_TOKEN) недоступны: поиск всегда
-        идёт внутри пространства имён модуля или общего SHARED_.
+        SESSION_STRING, BOT_TOKEN, WEB_TOKEN, PROXY_URL) недоступны: поиск
+        всегда идёт внутри пространства имён модуля или общего SHARED_.
         """
         norm = _norm_key(key)
         if not norm or not _ENV_KEY_RE.match(norm):
@@ -326,6 +379,22 @@ class Config:
         return bool(self.BOT_TOKEN)
 
     @property
+    def proxy_enabled(self) -> bool:
+        return bool(self.PROXY)
+
+    @property
+    def proxy_label(self) -> str:
+        """Описание прокси для логов — БЕЗ логина и пароля."""
+        if not self.PROXY:
+            return "не используется"
+        scheme = self.PROXY["scheme"]
+        host = self.PROXY["hostname"]
+        port = self.PROXY["port"]
+        host_part = f"[{host}]" if ":" in host else host
+        auth = "с авторизацией" if self.PROXY.get("username") else "без авторизации"
+        return f"{scheme}://{host_part}:{port} ({auth})"
+
+    @property
     def dashboard_url(self) -> str:
         """Адрес без токена — эту строку можно писать в логи/БД."""
         return _url(self.WEB_HOST, self.WEB_PORT)
@@ -342,6 +411,7 @@ class Config:
             "api_hash": mask(self.API_HASH),
             "bot_token": mask(self.BOT_TOKEN),
             "session_string": "задана" if self.SESSION_STRING else "файл сессии",
+            "proxy": self.proxy_label,
             "web_host": self.WEB_HOST,
             "web_port": self.WEB_PORT,
             "web_token": mask(self.WEB_TOKEN),

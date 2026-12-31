@@ -1,37 +1,3 @@
-"""Горячий загрузчик модулей Celestia.
-
-Гарантии загрузки:
-• атомарная замена: новый модуль импортируется и проходит setup() ДО выгрузки
-  старого; при любой ошибке прежняя версия остаётся работать;
-• хендлеры и inline/callback-хуки во время setup() только накапливаются
-  в записи и публикуются после успешного setup;
-• имя модуля обязано совпадать с именем файла;
-• каждому модулю выдаётся собственный блок групп Pyrogram;
-• повторный вход в загрузчик из setup()/teardown() даёт понятную ошибку.
-
-Производительность и расширяемость:
-• discover() и snapshot() кэшируются; кэш сбрасывается при любой мутации;
-• реестры inline_hooks / callback_hooks живут здесь и переживают перезагрузку
-  помощника; InlineBot работает с теми же словарями по ссылке.
-
-Доступ модуля к внешнему миру:
-• api.config — ограниченный срез (пути, адрес Dashboard), без секретов ядра;
-• api.env(key, default) — настройки модуля из .env с пространством имён:
-  <MODULE>_<KEY> → SHARED_<KEY> → default. Ядро не знает имён провайдеров.
-
-Метаданные (шапка модуля):
-• в начале файла допускаются комментарии вида
-      # Название: Погода
-      # Автор: @nick
-      # Версия: 1.0.0
-      # Описание: ...
-      # Команды: weather, forecast
-      # Теги: utility, api
-• комментариев нет в AST, поэтому шапка читается через tokenize;
-• все поля опциональны: модуль без шапки грузится как раньше;
-• шапка читается ДО exec_module — метаданные доступны даже если setup() упал;
-• расхождение «Команды:» с реальными командами даёт WARNING, не отказ.
-"""
 from __future__ import annotations
 
 import ast
@@ -58,6 +24,7 @@ from core import ui
 from core.config import Config, ModuleConfig
 from core.database import Database
 from core.logs import broker, log_event
+from core.net import ModuleHTTP
 
 BUILTIN_GROUP_BASE = 101
 CUSTOM_GROUP_BASE = 1001
@@ -181,6 +148,7 @@ class ModuleRecord:
     declared_commands: list[str] = field(default_factory=list)
     inline_hooks: dict[str, InlineHook] = field(default_factory=dict)
     callback_hooks: dict[str, CallbackHook] = field(default_factory=dict)
+    http: ModuleHTTP | None = None    # создаётся лениво через api.http
     group_base: int = 0
     group_idx: int = 0
     protected: bool = False
@@ -214,6 +182,24 @@ class ModuleAPI:
         if self._module_config is None:
             self._module_config = self._loader.config.module_view()
         return self._module_config
+
+    @property
+    def http(self) -> ModuleHTTP:
+        """HTTP-клиент с прокси из PROXY_URL. Сессию закрывает загрузчик.
+
+            data = await api.http.get_json(url)
+            res  = await api.http.post_json(url, json=payload)
+        """
+        if self._record.http is None:
+            self._record.http = ModuleHTTP(
+                self._record.name, getattr(self._loader.config, "PROXY", None)
+            )
+        return self._record.http
+
+    @property
+    def proxy_enabled(self) -> bool:
+        """Включён ли прокси. Адрес и креды модулю не выдаются."""
+        return bool(getattr(self._loader.config, "PROXY", None))
 
     @property
     def loader(self) -> "ModuleLoader":
@@ -480,6 +466,18 @@ class ModuleLoader:
                     registry.pop(key, None)
                     self._hook_owners.pop((kind, key), None)
 
+    # ---------- ресурсы модуля ----------
+    async def _close_http(self, record: ModuleRecord) -> None:
+        """Закрывает HTTP-сессию модуля. Без этого — Unclosed client session."""
+        http = record.http
+        record.http = None
+        if http is None:
+            return
+        try:
+            await http.aclose()
+        except Exception as exc:  # noqa: BLE001
+            log_event("WARNING", f"{record.name}: закрытие HTTP: {exc}", source="loader")
+
     # ---------- обнаружение ----------
     def discover(self) -> list[tuple[str, Path]]:
         now = time.monotonic()
@@ -694,10 +692,13 @@ class ModuleLoader:
             try:
                 await record.teardown()
             except asyncio.CancelledError:
+                await self._close_http(record)
                 raise
             except Exception as exc:  # noqa: BLE001
                 log_event("WARNING", f"{record.name}: teardown: {exc}", source="loader")
                 log_event("DEBUG", traceback.format_exc(), source="loader")
+        # HTTP закрываем ПОСЛЕ teardown: он ещё может дописать запрос.
+        await self._close_http(record)
 
     def _detach(self, record: ModuleRecord) -> None:
         if record.mod_name:
@@ -715,6 +716,8 @@ class ModuleLoader:
         was_loaded = record.loaded
         if was_loaded:
             await self._rollback(record)
+        else:
+            await self._close_http(record)
         record.loaded = False
         record.live = False
         self._detach(record)
@@ -735,6 +738,8 @@ class ModuleLoader:
             if record is not None:
                 if record.loaded:
                     await self._rollback(record)
+                else:
+                    await self._close_http(record)
                 record.loaded = False
                 record.live = False
                 self._detach(record)

@@ -1,9 +1,3 @@
-"""Единая БД Celestia (WAL): settings / modules_state / logs.
-
-Шаг 3: кэш префикса (get_prefix без I/O), add_logs_batch, атомарный toggle.
-Шаг 4: ротация logs — prune_logs() режет и по возрасту, и по числу строк,
-       иначе таблица растёт неограниченно и тормозит recent_logs().
-"""
 from __future__ import annotations
 
 import asyncio

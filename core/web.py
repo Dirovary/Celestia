@@ -1,28 +1,3 @@
-"""Dashboard Celestia: FastAPI + uvicorn в общем event loop.
-
-Доступ (шаг 2): токен + проверка Host/Origin, cookie HttpOnly/SameSite=Strict.
-Токен печатается ТОЛЬКО в консоль и не попадает в таблицу logs.
-О запуске сообщает одна строка в сводке main.py; здесь на успешном старте
-дополнительных INFO нет — только ссылка с токеном в консоль. Ошибки логируются.
-
-Производительность (шаг 3):
-• ОДИН глобальный broker-pump на процесс вместо pump на каждое WS-соединение;
-• всплеск событий state склеивается в один пересчёт за STATE_COALESCE;
-• GET /api/state и первое сообщение WS берут снимок из кэша STATE_TTL;
-• psutil.Process создаётся один раз, cpu_percent прогрет.
-
-Метаданные: _modules_view() пропускает title/author/version/description/tags
-из snapshot() — иначе фронт их не увидит.
-
-Формат команд единый для REST и WS:
-    commands: [{"name": "ai", "help": "Вопрос к AI"}, ...]
-
-Контракт для main.py:
-    dashboard = Dashboard(db=..., loader=..., client=..., config=..., started_at=...)
-    task = asyncio.create_task(dashboard.serve())
-    await dashboard.shutdown()      # затем task.cancel()
-InlineBot дергает await dashboard._broadcast_state().
-"""
 from __future__ import annotations
 
 import asyncio

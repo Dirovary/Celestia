@@ -70,9 +70,11 @@ async def teardown():              # опционально: закрыть се
 |---|---|---|
 | `api.client` | `pyrogram.Client` | Клиент юзербота |
 | `api.db` | `Database` | `get_setting/set_setting/delete_setting/get_prefix/...` |
-| `api.ui` | модуль `core.ui` | HTML-ответы и индикатор — раздел 6 |
+| `api.ui` | модуль `core.ui` | HTML-ответы и индикатор — раздел 7 |
+| `api.http` | `ModuleHTTP` | HTTP с прокси из `.env` — раздел 6 |
 | `api.config` | `ModuleConfig` | Только пути и адрес Dashboard, **без секретов** |
 | `api.env(key, default=None)` | `str \| None` | Настройки модуля из `.env` — раздел 5 |
+| `api.proxy_enabled` | `bool` | Включён ли прокси (адрес и креды не выдаются) |
 | `api.loader` | `ModuleLoader` | Загрузчик модулей |
 | `api.helper` | `InlineBot \| None` | Помощник; `None`, если бот не запущен |
 | `api.name` | `str` | Машинное имя (= имя файла) |
@@ -86,8 +88,8 @@ async def teardown():              # опционально: закрыть се
 
 Поля `api.config`: `BASE_DIR`, `DATA_DIR`, `BUILTIN_DIR`, `CUSTOM_DIR`,
 `WEB_DIR` (все `pathlib.Path`), `WEB_HOST`, `WEB_PORT`, свойство `dashboard_url`.
-Больше там ничего нет: `API_HASH`, `SESSION_STRING`, `BOT_TOKEN`, `WEB_TOKEN`
-модулю не выдаются.
+Больше там ничего нет: `API_HASH`, `SESSION_STRING`, `BOT_TOKEN`, `WEB_TOKEN`,
+`PROXY` модулю не выдаются.
 
 ---
 
@@ -122,7 +124,7 @@ async def teardown():              # опционально: закрыть се
 ## 5. Настройки модуля: `.env` и `api.env`
 
 Ядро **не знает** имён провайдеров, моделей и вообще настроек модулей.
-В `core/config.py` объявлены только Telegram, Dashboard и пути.
+В `core/config.py` объявлены только Telegram, прокси, Dashboard и пути.
 
 ### 5.1. Соглашение об именах
 
@@ -175,9 +177,9 @@ async def setup(api):
 
 ### 5.3. Что недоступно
 
-Ключи ядра (`API_ID`, `API_HASH`, `BOT_TOKEN`, `SESSION_STRING`, `WEB_TOKEN`)
-через `api.env` не читаются: поиск всегда идёт внутри `MODULE_` или `SHARED_`.
-`api.config` их тоже не содержит.
+Ключи ядра (`API_ID`, `API_HASH`, `BOT_TOKEN`, `SESSION_STRING`, `WEB_TOKEN`,
+`PROXY_URL`) через `api.env` не читаются: поиск всегда идёт внутри `MODULE_`
+или `SHARED_`. `api.config` их тоже не содержит.
 
 **Это гигиена, а не песочница.** Модуль исполняется с полными правами
 процесса и при желании прочитает `os.environ` напрямую. Пространства имён
@@ -198,9 +200,156 @@ units = await api.db.get_setting("weather.units", "metric")
 
 ---
 
-## 6. Работа с UI
+## 6. Сеть: `api.http`
 
-### 6.1. Где живёт визуал
+### 6.1. Зачем
+
+Прокси задаётся один раз в `.env` (`PROXY_URL`) и применяется ко всему:
+юзербот, помощник и запросы модулей. **В модуле про прокси ни строчки.**
+
+```python
+# БЫЛО — свой клиент, прокси нет, сессию надо закрывать самому
+async with aiohttp.ClientSession() as session:
+    async with session.get(url) as r:
+        data = await r.json()
+
+# СТАЛО — прокси из .env, сессия общая и закрывается ядром
+data = await api.http.get_json(url)
+```
+
+Нет `PROXY_URL` — тот же код работает напрямую. Сменил прокси — правишь
+`.env`, модули не трогаешь.
+
+### 6.2. Методы
+
+| Сигнатура | Возврат |
+|---|---|
+| `await api.http.get_json(url, **kw)` | `Any` — распарсенный JSON |
+| `await api.http.post_json(url, json=..., **kw)` | `Any` — распарсенный JSON |
+| `await api.http.get_text(url, encoding="utf-8", **kw)` | `str` |
+| `await api.http.get_bytes(url, **kw)` | `bytes` |
+| `await api.http.request(method, url, **kw)` | `HTTPResult` |
+| `api.http.stream(method, url, **kw)` | async context manager → `aiohttp.ClientResponse` |
+| `await api.http.session()` | сырая `aiohttp.ClientSession` (закрывать НЕ нужно) |
+
+Общие `**kw`: `params`, `headers`, `json`, `data`, `timeout`, `max_bytes`,
+`check`, `allow_redirects`, `max_redirects`, плюс любые параметры aiohttp.
+
+Значения по умолчанию: **таймаут 30 с** (connect 10 с), **лимит ответа 8 МБ**,
+редиректы до 5, `check=True` (статус ≥ 400 → исключение),
+`User-Agent: Celestia/<версия> (+module:<имя>)`.
+
+`timeout` принимает число секунд или `aiohttp.ClientTimeout`.
+`max_bytes` — предел размера тела; `check=False` — не бросать на статусе.
+
+### 6.3. `HTTPResult`
+
+```python
+res = await api.http.request("GET", url, check=False)
+res.status          # int
+res.url             # str, финальный URL после редиректов
+res.headers         # dict[str, str]
+res.body            # bytes
+res.ok              # bool: 200 <= status < 300
+res.text("utf-8")   # str
+res.json()          # Any
+res.raise_for_status()
+```
+
+### 6.4. Ошибки
+
+```python
+from core.net import HTTPError, HTTPStatusError
+
+try:
+    data = await api.http.get_json(url, timeout=15)
+except HTTPStatusError as exc:      # сервер ответил 4xx/5xx
+    exc.status, exc.url, exc.body
+except HTTPError as exc:            # таймаут, сеть, лимит размера, битый JSON
+    ...
+```
+
+`HTTPStatusError` — подкласс `HTTPError`, поэтому одного `except HTTPError`
+достаточно, если статус отдельно не нужен. Сетевые исключения aiohttp
+наружу не протекают.
+
+### 6.5. Примеры
+
+```python
+# GET с параметрами и заголовками
+data = await api.http.get_json(
+    "https://api.openweathermap.org/data/2.5/weather",
+    params={"q": city, "appid": key, "units": "metric"},
+    timeout=15,
+)
+
+# POST JSON (ответ тоже JSON)
+data = await api.http.post_json(
+    "https://api.groq.com/openai/v1/chat/completions",
+    headers={"Authorization": f"Bearer {key}"},
+    json={"model": model, "messages": [{"role": "user", "content": prompt}]},
+    timeout=60,
+)
+
+# Нужен статус сам по себе
+res = await api.http.request("GET", url, check=False)
+if res.status == 404:
+    ...
+
+# Большой файл / SSE — потоком, без лимита размера
+async with api.http.stream("GET", url) as resp:
+    if resp.status != 200:
+        raise RuntimeError(f"HTTP {resp.status}")
+    async for chunk in resp.content.iter_chunked(65536):
+        ...
+```
+
+Долгий запрос стоит обернуть в индикатор (раздел 7.7):
+
+```python
+async with api.ui.StatusIndicator(message, "Спрашиваю AI") as status:
+    try:
+        data = await api.http.post_json(url, json=payload, timeout=90)
+    except HTTPError as exc:
+        await status.finish(api.ui.error("Сбой запроса", api.ui.esc(str(exc))))
+        return
+    await status.finish(api.ui.panel("Ответ", {"Текст": data["choices"][0]["message"]["content"]}))
+```
+
+### 6.6. Жизненный цикл
+
+- Сессия **одна на модуль**, создаётся при первом запросе.
+- Закрывается загрузчиком при `.unload`, `.delmod`, `.reload`, откате `setup()`
+  и остановке ядра — **после** `teardown()`, чтобы он мог дописать запрос.
+- В `teardown()` вызывать `api.http.aclose()` не нужно.
+- После выгрузки клиент закрыт: обращение к нему даст `HTTPError`.
+
+### 6.7. Границы
+
+| Что | Через прокси |
+|---|---|
+| MTProto: команды, сообщения, `client.download_media` | да |
+| Помощник, inline-панель | да |
+| Запросы модуля через `api.http` | да |
+| Свой `aiohttp` / `httpx` / `requests` в модуле | **нет** |
+| `.dlmod` (скачивание модуля по ссылке) | **нет**, намеренно |
+| Dashboard | не применимо, он входящий |
+
+`.dlmod` ходит напрямую: там анти-SSRF резолвер, пускающий только публичные
+IP. С прокси DNS резолвит прокси, а не мы, и проверка теряет смысл. Если
+GitHub недоступен без прокси — ставь модули ответом на `.py` файл.
+
+`trust_env=False`: переменные `HTTP_PROXY`/`HTTPS_PROXY` из окружения
+игнорируются, чтобы не наложить второй прокси поверх заданного.
+
+**Модуль всегда может обойти `api.http`.** Это удобный интерфейс, а не
+песочница: код с полными правами процесса откроет прямой сокет, если захочет.
+
+---
+
+## 7. Работа с UI
+
+### 7.1. Где живёт визуал
 
 | Что | Где | Зависимость от модулей |
 |---|---|---|
@@ -212,7 +361,7 @@ units = await api.db.get_setting("weather.units", "metric")
 `api.ui` и `core.renderer`. Если выключить `.unload visuals`, индикатор
 «выполняется…» и все HTML-хелперы у остальных модулей продолжат работать.
 
-### 6.2. Два правила HTML, которые ломает каждый второй
+### 7.2. Два правила HTML, которые ломает каждый второй
 
 **Правило 1. Клиент создан с `parse_mode=DISABLED`.**
 Любой прямой вызов без явного `parse_mode` покажет теги как обычный текст:
@@ -235,7 +384,7 @@ await client.send_message(message.chat.id, "<b>Привет</b>",
 `blockquote`, `a href`, `spoiler`, `tg-emoji`. Списков, таблиц, `<div>`,
 `<br>` **нет** — перенос строки это `\n`. Неподдержанный тег = ошибка 400.
 
-### 6.3. Экранирование: что автоматически, а что нет
+### 7.3. Экранирование: что автоматически, а что нет
 
 `ui.esc(obj)` = `html.escape(str(obj), quote=False)` — экранирует `< > &`,
 но **не кавычки**. Пригоден для текстовых узлов, не для значений атрибутов.
@@ -266,7 +415,7 @@ await ui.respond(message, ui.panel("Отчёт", {"Город": city},
 Значения в `panel` оборачиваются в `<code>` и экранируются автоматически —
 повторный `esc()` там даст двойное экранирование (`&amp;lt;`). Не надо.
 
-### 6.4. Длина сообщения
+### 7.4. Длина сообщения
 
 Лимит Telegram — 4096 **UTF-16 code units** (эмодзи считается за 2, а не за 1
 символ Python). Все хелперы прогоняют результат через внутренний `_clip`,
@@ -276,7 +425,7 @@ await ui.respond(message, ui.panel("Отчёт", {"Город": city},
 Вывод: обрезать текст вручную перед `ui.respond` не нужно. Но лучше не
 строить панель на 10 000 символов — обрезка потеряет хвост.
 
-### 6.5. Полный список хелперов `api.ui`
+### 7.5. Полный список хелперов `api.ui`
 
 **Конструкторы HTML (синхронные, возвращают `str`):**
 
@@ -314,7 +463,7 @@ await ui.respond(message, ui.panel("Отчёт", {"Город": city},
 **Константы:** `BRAND="✦"`, `PANEL="◈"`, `DETAIL="⊹"`, `FIELD="▸"`,
 `MAX_LEN=4096`, `PARSE_MODE`.
 
-### 6.6. Сценарий A — быстрый ответ
+### 7.6. Сценарий A — быстрый ответ
 
 ```python
 @api.on_command("hello", "Поздороваться")
@@ -327,7 +476,7 @@ async def hello(client, message):
 ни команды, ни лишнего сообщения. Это фирменное поведение Celestia,
 не обходи его прямыми `send_message`.
 
-### 6.7. Сценарий B — долгая операция
+### 7.7. Сценарий B — долгая операция
 
 ```python
 @api.on_command("report", "Собрать отчёт")
@@ -368,7 +517,7 @@ async def report(client, message) -> str:
 
 Порядок декораторов важен: `on_command` сверху. Возврат `None` — ошибка.
 
-### 6.8. Сценарий C — медиа-результат
+### 7.8. Сценарий C — медиа-результат
 
 Картинку нельзя «отредактировать» в текстовое сообщение, поэтому:
 отправляем файл сами, затем удаляем сообщение команды через `drop()`.
@@ -400,7 +549,7 @@ if replied is not None:
 await api.ui.safe_send(client.send_photo, message.chat.id, bio, **kwargs)
 ```
 
-### 6.9. Кнопки: только через помощника
+### 7.9. Кнопки: только через помощника
 
 Инлайн-кнопки — прерогатива ботов. Вся интерактивность Celestia поэтому
 живёт в панели помощника, а не в сообщениях юзербота. Параметр
@@ -432,7 +581,7 @@ if helper is not None and helper.username:
 нет токена). Всегда предусматривай текстовый фолбэк — иначе команда у
 пользователя просто не сработает.
 
-### 6.10. PNG-карточки
+### 7.10. PNG-карточки
 
 Тоже ядро, импортируется напрямую:
 
@@ -452,7 +601,7 @@ label = status_label(user.status, is_bot=user.is_bot)   # "Online" / "Bot" / ...
 Рендер может упасть (нет шрифта, битый файл) — оборачивай в `try` и отдавай
 текстовую панель фолбэком, как это делает `visuals.py`.
 
-### 6.11. Анти-паттерны
+### 7.11. Анти-паттерны
 
 | Не делай | Делай вместо |
 |---|---|
@@ -470,10 +619,12 @@ label = status_label(user.status, is_bot=user.is_bot)   # "Online" / "Bot" / ...
 | Обрезка/правка `loader.snapshot()` | это копия для чтения, не источник правды |
 | Хардкод ключа/модели в коде | `api.env(...)` + дефолт-константа в модуле |
 | Чтение `os.environ` напрямую | `api.env(...)` — пространство имён и общий `SHARED_` |
+| Свой `aiohttp.ClientSession()` в модуле | `api.http` — прокси, таймауты и закрытие сессии бесплатно |
+| `await api.http.aclose()` в `teardown()` | ничего не делай, закроет загрузчик |
 
 ---
 
-## 7. Гарантии ядра
+## 8. Гарантии ядра
 
 - **Атомарная загрузка.** Новый модуль импортируется и проходит `setup()`
   до выгрузки старого. Ошибка в `.reload` — прежняя версия продолжает работать.
@@ -481,7 +632,8 @@ label = status_label(user.status, is_bot=user.is_bot)   # "Online" / "Bot" / ...
   загрузчика прежний файл возвращается на место.
 - **Хендлеры и хуки публикуются после успешного `setup()`** — двойного
   перехвата команд во время загрузки нет.
-- **Откат.** При падении `setup()` снимаются хендлеры/хуки и вызывается `teardown()`.
+- **Откат.** При падении `setup()` снимаются хендлеры/хуки, вызывается
+  `teardown()` и закрывается HTTP-сессия модуля.
 - **Исключение в команде** логируется с трейсбеком и превращается в
   `ui.error` в чате; ядро продолжает работать.
 - **Свой блок групп Pyrogram** на модуль (64 группы), пересечений нет.
@@ -489,7 +641,7 @@ label = status_label(user.status, is_bot=user.is_bot)   # "Online" / "Bot" / ...
 
 ---
 
-## 8. Ограничения
+## 9. Ограничения
 
 1. **Не вызывай `loader.load_file/reload/unload/toggle` из `setup()`/`teardown()`** —
    вернётся ошибка `[contract]`. Нужна горячая операция — вынеси в фоновую задачу.
@@ -502,10 +654,12 @@ label = status_label(user.status, is_bot=user.is_bot)   # "Online" / "Bot" / ...
 7. Файл, положенный в `modules/custom/` вручную, появится в списке до 5 секунд
    (кэш обнаружения). `.dlmod`/`.delmod` сбрасывают кэш немедленно.
 8. `.env` читается один раз при старте — изменения требуют перезапуска.
+9. `api.http` не делает авто-ретраев и не проверяет адреса на «внутренность» —
+   это клиент для публичных API. Retry реализует модуль, если он нужен.
 
 ---
 
-## 9. Файловая система и данные
+## 10. Файловая система и данные
 
 Модуль не пишет в `modules/builtin/`. Свои данные — в `api.config.DATA_DIR`.
 Изменяемые предпочтения — через `api.db.get_setting/set_setting` с ключом,
@@ -514,7 +668,7 @@ label = status_label(user.status, is_bot=user.is_bot)   # "Online" / "Bot" / ...
 
 ---
 
-## 10. Сводка сигнатур (для ассистента)
+## 11. Сводка сигнатур (для ассистента)
 
 ```python
 # --- регистрация ---
@@ -529,8 +683,23 @@ api.name: str; api.meta: dict
 api.env(key: str, default: str | None = None) -> str | None   # <MODULE>_KEY → SHARED_KEY → default
 api.config: ModuleConfig      # BASE_DIR, DATA_DIR, BUILTIN_DIR, CUSTOM_DIR, WEB_DIR,
                               # WEB_HOST, WEB_PORT, .dashboard_url — без секретов
+api.proxy_enabled: bool
 await api.prefix() -> str
 api.log(level: str, message: str) -> None
+
+# --- сеть (прокси из .env подставляется сам) ---
+await api.http.get_json(url, **kw) -> Any
+await api.http.post_json(url, json=..., **kw) -> Any
+await api.http.get_text(url, encoding="utf-8", **kw) -> str
+await api.http.get_bytes(url, **kw) -> bytes
+await api.http.request(method, url, *, params=None, headers=None, json=None, data=None,
+                       timeout=None, max_bytes=None, check=True,
+                       allow_redirects=True, max_redirects=5, **extra) -> HTTPResult
+async with api.http.stream(method, url, **kw) as resp: ...   # aiohttp.ClientResponse
+await api.http.session() -> aiohttp.ClientSession            # закрывать НЕ нужно
+# HTTPResult: .status .url .headers .body .ok .text(enc) .json() .raise_for_status()
+# ошибки: from core.net import HTTPError, HTTPStatusError
+# дефолты: таймаут 30 с, лимит тела 8 МБ, check=True, редиректы до 5
 
 # --- ui: конструкторы (sync, -> str) ---
 ui.esc(obj) -> str                       # < > &, БЕЗ кавычек
@@ -572,3 +741,4 @@ status_label(status, is_bot=False) -> str
 7. Никаких обращений к загрузчику из `setup()`/`teardown()`.
 8. Настройки — `api.env`, дефолты — константы в модуле; в ядро имена
    провайдеров и моделей не добавляются.
+9. Сеть — `api.http`, не свои сессии; прокси в коде модуля не хардкодится.

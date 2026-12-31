@@ -9,6 +9,14 @@ Pillow>=10.1.0
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 
+# SOCKS-прокси для Pyrogram/kurigram (PROXY_URL=socks5://...).
+# Обычно тянется самим kurigram; объявлено явно, чтобы работало гарантированно.
+python-socks[asyncio]>=2.4.0
+
+# SOCKS/HTTP-прокси для api.http (сеть модулей). Чистый Python,
+# переиспользует python-socks — компилятор на Termux не нужен.
+aiohttp-socks>=0.8.4
+
 # Опционально: C-AES для kurigram (в разы быстрее скачивание файлов).
 # Требует компилятор на Termux, поэтому не в обязательных зависимостях.
 # tgcrypto>=1.2.5
