@@ -1,3 +1,30 @@
+"""Конфигурация Celestia: .env + пути проекта.
+
+Ядро знает только про себя: Telegram, прокси, Dashboard, пути. Настройки
+модулей здесь НЕ объявляются и НЕ хранятся — они живут в .env_modules.
+
+Два файла настроек:
+• .env           — ядро: API_ID, API_HASH, BOT_TOKEN, SESSION_STRING,
+                   PROXY_URL, WEB_HOST, WEB_PORT, WEB_TOKEN.
+                   Читается ОДИН раз при старте. Прокси требует рестарта.
+• .env_modules   — модули. Читается СВЕЖИМ при каждой загрузке модуля:
+                   .reload подхватывает новые значения без перезапуска ядра.
+                   Модули ищут ключи только здесь (+ переменные окружения).
+                   Файл создаётся автоматически при первом запуске.
+
+Значения берутся из снимка, сделанного при старте (os.environ поверх .env),
+поэтому правка .env требует перезапуска — поведение предсказуемое.
+
+Контракт для main.py:
+    cfg = Config.load()      # classmethod, читает .env и переменные окружения
+    cfg.ensure_dirs()        # каталоги + пустой .env_modules при первом старте
+
+BOT_TOKEN опционален: пустое значение — штатный сценарий, при котором
+core/bot_setup.py создаёт помощника через @BotFather и кладёт токен в БД.
+Пустой BOT_TOKEN НЕ ошибка конфигурации, а битый — ошибка.
+
+Всё через pathlib, без Windows-специфики: работает и в Termux.
+"""
 from __future__ import annotations
 
 import os
@@ -5,7 +32,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Mapping
 from urllib.parse import unquote, urlsplit
 
 try:  # python-dotenv есть в requirements, но модуль остаётся рабочим и без него
@@ -15,9 +42,24 @@ except ImportError:  # pragma: no cover - запасной парсер ниже
 
 from core.security import MIN_TOKEN_LEN
 
-__all__ = ["Config", "ConfigError", "ModuleConfig", "SHARED_PREFIX"]
+__all__ = [
+    "Config", "ConfigError", "ModuleConfig",
+    "ModuleSettings", "SettingDeclaration",
+    "read_module_env_file", "build_module_settings",
+    "SHARED_PREFIX", "MODULES_ENV_NAME", "CORE_SETTING_KEYS",
+    "MAX_DECLARED_SETTINGS",
+]
 
 SHARED_PREFIX = "SHARED_"
+MODULES_ENV_NAME = ".env_modules"
+MAX_DECLARED_SETTINGS = 24
+
+# Ключи ядра, которые модуль не может объявить через api.env_declare.
+# Даже с префиксом модуля они бессмысленны — запрещаем явно.
+CORE_SETTING_KEYS = frozenset({
+    "API_ID", "API_HASH", "BOT_TOKEN", "SESSION_STRING",
+    "PROXY_URL", "WEB_HOST", "WEB_PORT", "WEB_TOKEN",
+})
 
 
 class ConfigError(RuntimeError):
@@ -28,14 +70,13 @@ class ConfigError(RuntimeError):
 _TOKEN_RE = re.compile(r"^\d{5,16}:[A-Za-z0-9_-]{20,}$")
 _HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
-# Ключ снимка .env: латиница в верхнем регистре, цифры и _, до 64 символов.
-_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+# Ключ снимка: латиница в верхнем регистре, цифры и _, до 64 символов.
+ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
 # Dashboard слушает только локаль — публичный бинд запрещён by design.
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 # Схемы прокси, которые понимает Pyrogram/kurigram.
-# socks5h — то же, что socks5: DNS резолвит прокси (у Pyrogram rdns включён).
 _PROXY_SCHEMES = {
     "socks5": "socks5",
     "socks5h": "socks5",
@@ -52,7 +93,7 @@ def _clean(value: str | None) -> str:
     return value.strip()
 
 
-def _norm_key(value: str) -> str:
+def norm_key(value: str) -> str:
     """'groq-api key' → 'GROQ_API_KEY'. Единая нормализация имён настроек."""
     return re.sub(r"[^A-Za-z0-9]+", "_", str(value or "").strip()).strip("_").upper()
 
@@ -68,18 +109,22 @@ def _as_int(raw: str | None, default: int, name: str) -> int:
 
 
 def _read_env_file(path: Path) -> dict[str, str]:
-    """Читает .env: сначала python-dotenv, иначе простой построчный разбор."""
+    """Читает .env/.env_modules: python-dotenv, иначе построчный разбор."""
     if not path.is_file():
         return {}
     if dotenv_values is not None:
         try:
             raw = dotenv_values(path, encoding="utf-8-sig")
             return {str(k): _clean(v) for k, v in raw.items() if k}
-        except Exception:  # noqa: BLE001 — битый .env не должен ронять импорт
+        except Exception:  # noqa: BLE001 — битый файл не должен ронять импорт
             pass
 
     values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return {}
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -93,19 +138,15 @@ def _read_env_file(path: Path) -> dict[str, str]:
 
 
 def _env_snapshot(file_values: dict[str, str]) -> dict[str, str]:
-    """Снимок настроек: .env, поверх него непустые переменные окружения.
-
-    Пустая переменная окружения не затирает значение из файла — иначе
-    заготовка `AI_GROQ_API_KEY=` в шаблоне ломала бы рабочую настройку.
-    """
+    """Снимок настроек ядра: .env, поверх него непустые переменные окружения."""
     merged: dict[str, str] = {}
     for raw_key, raw_value in file_values.items():
-        key = _norm_key(raw_key)
-        if _ENV_KEY_RE.match(key):
+        key = norm_key(raw_key)
+        if ENV_KEY_RE.match(key):
             merged[key] = _clean(raw_value)
     for raw_key, raw_value in os.environ.items():
-        key = _norm_key(raw_key)
-        if not _ENV_KEY_RE.match(key):
+        key = norm_key(raw_key)
+        if not ENV_KEY_RE.match(key):
             continue
         value = _clean(raw_value)
         if value:
@@ -113,18 +154,94 @@ def _env_snapshot(file_values: dict[str, str]) -> dict[str, str]:
     return merged
 
 
+def read_module_env_file(path: Path) -> dict[str, str]:
+    """Читает .env_modules. Нормализует ключи, отбрасывает пустые значения.
+
+    Пустой/отсутствующий/битый файл → {}. Никогда не бросает: модуль
+    просто увидит «значение не задано» вместо падения ядра.
+    """
+    try:
+        raw = _read_env_file(path)
+    except Exception:  # noqa: BLE001
+        return {}
+    result: dict[str, str] = {}
+    for key, value in raw.items():
+        norm = norm_key(key)
+        if norm and ENV_KEY_RE.match(norm):
+            clean = _clean(value)
+            if clean:
+                result[norm] = clean
+    return result
+
+
+def _os_env_snapshot() -> dict[str, str]:
+    """Переменные окружения процесса, нормализованные, без пустых."""
+    out: dict[str, str] = {}
+    for key, value in os.environ.items():
+        norm = norm_key(key)
+        if norm and ENV_KEY_RE.match(norm):
+            clean = _clean(value)
+            if clean:
+                out[norm] = clean
+    return out
+
+
+def build_module_settings(prefix: str, file_values: dict[str, str]) -> "ModuleSettings":
+    """Снимок настроек модуля: файл + переменные окружения процесса."""
+    return ModuleSettings(
+        prefix=prefix,
+        file_values=MappingProxyType(file_values),
+        os_values=MappingProxyType(_os_env_snapshot()),
+    )
+
+
+@dataclass(frozen=True)
+class SettingDeclaration:
+    """Объявление настройки модуля. Ключ хранится без префикса."""
+    key: str            # "API_KEY"
+    full_key: str       # "WEATHER_API_KEY"
+    required: bool = False
+    default: str | None = None
+    help: str = ""
+
+
+@dataclass(frozen=True)
+class ModuleSettings:
+    """Иммутабельный снимок настроек модуля на момент загрузки.
+
+    Приоритет поиска для каждого ключа (первое непустое побеждает):
+    1. Переменная окружения процесса: <ПРЕФИКС>_<КЛЮЧ>
+    2. Переменная окружения процесса: SHARED_<КЛЮЧ>
+    3. .env_modules: <ПРЕФИКС>_<КЛЮЧ>
+    4. .env_modules: SHARED_<КЛЮЧ>
+    5. default
+
+    Файл .env ядра НЕ читается: модули не видят ядровые секреты.
+    """
+    prefix: str
+    file_values: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    os_values: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+
+    def get(self, key: str, default: str | None = None) -> str | None:
+        norm = norm_key(key)
+        if not norm or not ENV_KEY_RE.match(norm):
+            return default
+        candidates = (self.prefix + norm, SHARED_PREFIX + norm)
+        for source in (self.os_values, self.file_values):
+            for candidate in candidates:
+                value = source.get(candidate)
+                if value:
+                    return value
+        return default
+
+
 def _url(host: str, port: int) -> str:
     host_part = f"[{host}]" if ":" in host else host
     return f"http://{host_part}:{port}"
 
 
-def _parse_proxy(raw: str) -> dict[str, Any] | None:
-    """PROXY_URL → dict для pyrogram.Client(proxy=...).
-
-    Формат: scheme://[user:pass@]host:port
-    Без схемы ('127.0.0.1:1080') подразумевается socks5 — самый частый случай.
-    Пустая строка → None (прямое соединение).
-    """
+def _parse_proxy(raw: str) -> dict | None:
+    """PROXY_URL → dict для pyrogram.Client(proxy=...). Пусто → None."""
     value = _clean(raw)
     if not value:
         return None
@@ -162,7 +279,7 @@ def _parse_proxy(raw: str) -> dict[str, Any] | None:
             "(ссылка вида t.me/proxy?server=… — это MTProto, он не поддерживается)"
         )
 
-    proxy: dict[str, Any] = {"scheme": scheme, "hostname": host, "port": port}
+    proxy: dict = {"scheme": scheme, "hostname": host, "port": port}
     if parts.username:
         proxy["username"] = unquote(parts.username)
     if parts.password:
@@ -174,10 +291,8 @@ def _parse_proxy(raw: str) -> dict[str, Any] | None:
 class ModuleConfig:
     """Ограниченный срез конфига для модулей: пути и адрес Dashboard.
 
-    Секретов ядра (API_HASH, SESSION_STRING, BOT_TOKEN, WEB_TOKEN, прокси
-    с логином/паролем) здесь нет. Настройки модуля — через api.env(...).
+    Секретов ядра здесь нет. Настройки модуля — через api.env(...).
     """
-
     BASE_DIR: Path
     DATA_DIR: Path
     BUILTIN_DIR: Path
@@ -193,7 +308,7 @@ class ModuleConfig:
 
 @dataclass(frozen=True)
 class Config:
-    """Неизменяемый снимок настроек на весь процесс."""
+    """Неизменяемый снимок настроек ядра на весь процесс."""
 
     # --- Telegram ---
     API_ID: int = 0
@@ -202,7 +317,7 @@ class Config:
     SESSION_STRING: str = field(default="", repr=False)  # пусто → файл сессии
 
     # --- Прокси (None = прямое соединение) ---
-    PROXY: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    PROXY: dict | None = field(default=None, repr=False, compare=False)
 
     # --- Dashboard ---
     WEB_HOST: str = "127.0.0.1"
@@ -216,8 +331,9 @@ class Config:
     CUSTOM_DIR: Path = field(default_factory=lambda: Path.cwd() / "modules" / "custom")
     WEB_DIR: Path = field(default_factory=lambda: Path.cwd() / "web")
     DB_PATH: Path = field(default_factory=lambda: Path.cwd() / "data" / "celestia.db")
+    MODULES_ENV_PATH: Path = field(default_factory=lambda: Path.cwd() / ".env_modules")
 
-    # --- Снимок .env для модулей (значения не показываем в repr) ---
+    # --- Снимок .env ядра (значения не показываем в repr) ---
     ENV: Mapping[str, str] = field(
         default_factory=lambda: MappingProxyType({}), repr=False, compare=False
     )
@@ -231,11 +347,7 @@ class Config:
         env_file: str | os.PathLike[str] | None = None,
         base_dir: str | os.PathLike[str] | None = None,
     ) -> "Config":
-        """Собирает конфиг: переменные окружения имеют приоритет над .env.
-
-        base_dir по умолчанию — корень проекта (родитель каталога core/),
-        а не текущая рабочая директория: запуск из любого места даёт те же пути.
-        """
+        """Собирает конфиг ядра. Переменные окружения выше .env."""
         if base_dir is not None:
             base = Path(base_dir).expanduser().resolve()
         else:
@@ -279,7 +391,7 @@ class Config:
         if web_token and any(ch.isspace() for ch in web_token):
             problems.append("WEB_TOKEN не должен содержать пробелов")
 
-        proxy: dict[str, Any] | None = None
+        proxy: dict | None = None
         try:
             proxy = _parse_proxy(get("PROXY_URL"))
         except ValueError as exc:
@@ -313,6 +425,7 @@ class Config:
             CUSTOM_DIR=modules_dir / "custom",
             WEB_DIR=base / "web",
             DB_PATH=data_dir / "celestia.db",
+            MODULES_ENV_PATH=base / MODULES_ENV_NAME,
             ENV=MappingProxyType(snapshot),
         )
 
@@ -320,43 +433,43 @@ class Config:
     # Файловая система
     # ------------------------------------------------------------------
     def ensure_dirs(self) -> None:
-        """Идемпотентно создаёт рабочие каталоги (в т.ч. modules/custom)."""
+        """Идемпотентно создаёт рабочие каталоги и пустой .env_modules."""
         for directory in (self.DATA_DIR, self.BUILTIN_DIR, self.CUSTOM_DIR, self.WEB_DIR):
             directory.mkdir(parents=True, exist_ok=True)
+        self.ensure_module_env()
+
+    def ensure_module_env(self) -> None:
+        """Создаёт пустой .env_modules с шапкой, если файла нет.
+
+        Вызывается из ensure_dirs() при каждом старте — логировать нельзя,
+        БД ещё не открыта. Ошибки записи подавляются.
+        """
+        if self.MODULES_ENV_PATH.is_file():
+            return
+        header = (
+            "# Celestia · настройки модулей.\n"
+            "# Заполни значения и сделай .reload <имя> — перезапуск ядра не нужен.\n"
+            "# Модуль ищет свой ключ так:\n"
+            "#   переменная окружения → <ИМЯ_МОДУЛЯ>_<КЛЮЧ> → SHARED_<КЛЮЧ> → по умолчанию.\n"
+            "# Подробности: docs/MODULES.md, раздел «Настройки модуля».\n"
+        )
+        try:
+            self.MODULES_ENV_PATH.write_text(header, encoding="utf-8")
+        except OSError:
+            pass
 
     # ------------------------------------------------------------------
-    # Настройки модулей
+    # Служебное для ядра
     # ------------------------------------------------------------------
     @staticmethod
     def env_prefix(module_name: str) -> str:
         """'weather' → 'WEATHER_'. Ведущие/замыкающие '_' отбрасываются."""
-        cleaned = _norm_key(module_name)
+        cleaned = norm_key(module_name)
         return f"{cleaned}_" if cleaned else "MODULE_"
 
-    def module_env(
-        self, module_name: str, key: str, default: str | None = None
-    ) -> str | None:
-        """Настройка модуля: <MODULE>_<KEY> → SHARED_<KEY> → default.
-
-        Пустое значение считается «не задано». Ключи ядра (API_HASH,
-        SESSION_STRING, BOT_TOKEN, WEB_TOKEN, PROXY_URL) недоступны: поиск
-        всегда идёт внутри пространства имён модуля или общего SHARED_.
-        """
-        norm = _norm_key(key)
-        if not norm or not _ENV_KEY_RE.match(norm):
-            raise ValueError(
-                f"Имя настройки {key!r}: нужны латинские буквы, цифры и _ "
-                f"(первый символ — буква, до 64 символов)"
-            )
-        for candidate in (self.env_prefix(module_name) + norm, SHARED_PREFIX + norm):
-            value = self.ENV.get(candidate)
-            if value:
-                return value
-        return default
-
     def env_raw(self, key: str, default: str | None = None) -> str | None:
-        """Прямой доступ к снимку по точному имени — только для ядра."""
-        return self.ENV.get(_norm_key(key)) or default
+        """Прямой доступ к снимку ядра по точному имени — только для ядра."""
+        return self.ENV.get(norm_key(key)) or default
 
     def module_view(self) -> ModuleConfig:
         """Срез конфига, который отдаётся модулям через api.config."""

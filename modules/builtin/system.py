@@ -18,6 +18,8 @@
 
 Установка атомарна: файл подменяется через os.replace, при отказе загрузчика
 прежняя версия возвращается на место, а рабочий модуль остаётся в памяти.
+После успешной установки загрузчик дописывает заготовки настроек модуля
+в .env_modules (install=True).
 
 Помни: ast.parse — проверка синтаксиса, не песочница. Установленный модуль
 исполняется с полными правами процесса; ставь только свой код.
@@ -228,6 +230,8 @@ async def _install(loader, name: str, code: str) -> tuple[str, str]:
 
     Возвращает (name, команды). При отказе загрузчика прежний файл
     возвращается на место, а уже загруженный модуль остаётся работать.
+    install=True: после успешной загрузки ядро допишет заготовки настроек
+    модуля в .env_modules.
     """
     target = loader.config.CUSTOM_DIR / f"{name}.py"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -248,7 +252,7 @@ async def _install(loader, name: str, code: str) -> tuple[str, str]:
         raise SourceError(f"Не удалось записать файл модуля: {exc}") from None
 
     try:
-        record = await loader.load_file(target, kind="custom")
+        record = await loader.load_file(target, kind="custom", install=True)
     except ModuleLoadError as exc:
         restored = False
         if previous is not None:

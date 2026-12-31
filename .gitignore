@@ -6,6 +6,9 @@
 *.session-journal
 *.session*
 
+# Настройки модулей: содержат ключи и секреты
+.env_modules
+
 # Runtime-состояние: БД, сессии, загрузки
 data/
 !data/.gitkeep

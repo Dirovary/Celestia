@@ -1,3 +1,21 @@
+"""Горячий загрузчик модулей Celestia.
+
+Гарантии загрузки:
+• атомарная замена: новый модуль импортируется и проходит setup() ДО выгрузки
+  старого; при любой ошибке прежняя версия остаётся работать;
+• хендлеры и хуки во время setup() только накапливаются и публикуются
+  после успешного setup;
+• имя модуля обязано совпадать с именем файла;
+• каждому модулю выдаётся собственный блок групп Pyrogram;
+• повторный вход в загрузчик из setup()/teardown() даёт понятную ошибку.
+
+Настройки модулей (.env_modules):
+• снимок строится ДО setup() — модуль может читать настройки сразу;
+• .reload перечитывает файл свежим: правка значений не требует рестарта ядра;
+• заготовки дописываются в файл ТОЛЬКО при установке через .dlmod,
+  после успешной загрузки, и только дописыванием в конец;
+• .env ядра модулям не виден; прокси по-прежнему требует полного рестарта.
+"""
 from __future__ import annotations
 
 import ast
@@ -21,7 +39,19 @@ from pyrogram.handlers import Handler, MessageHandler
 from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from core import ui
-from core.config import Config, ModuleConfig
+from core.config import (
+    CORE_SETTING_KEYS,
+    ENV_KEY_RE,
+    MAX_DECLARED_SETTINGS,
+    SHARED_PREFIX,
+    Config,
+    ModuleConfig,
+    ModuleSettings,
+    SettingDeclaration,
+    build_module_settings,
+    norm_key,
+    read_module_env_file,
+)
 from core.database import Database
 from core.logs import broker, log_event
 from core.net import ModuleHTTP
@@ -35,12 +65,12 @@ NAME_RE = re.compile(r"^[A-Za-z_]\w{0,63}$")
 HOOK_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 PROTECTED_NAMES = frozenset({"system"})
 
-# Пространства имён callback/inline, занятые самой панелью помощника.
+# Пространства имён, занятые самой панелью помощника.
 RESERVED_HOOK_PREFIXES = frozenset({
     "menu", "mods", "logs", "pref", "toggle", "info", "core", "system", "help",
 })
 
-# Ключи шапки-комментариев → поля ModuleRecord. Регистр ключа не важен.
+# Ключи шапки-комментариев → поля ModuleRecord.
 META_KEYS = {
     "название": "title", "name": "title", "title": "title",
     "автор": "author", "author": "author",
@@ -50,14 +80,11 @@ META_KEYS = {
     "теги": "tags", "tags": "tags",
 }
 
-# Ограничения метаданных: панели Telegram не резиновые.
 META_LIMITS = {"title": 128, "author": 128, "version": 32, "description": 512}
 MAX_TAGS = 12
 TAG_MAX_LEN = 24
 MAX_DECLARED_COMMANDS = 32
 
-# Токены, которые не считаются «началом кода» при чтении шапки.
-# STRING разрешает ведущий docstring между шапкой и импортами.
 _HEADER_SKIP = frozenset({
     tokenize.ENCODING, tokenize.NL, tokenize.NEWLINE,
     tokenize.INDENT, tokenize.DEDENT, tokenize.STRING, tokenize.ENDMARKER,
@@ -79,7 +106,6 @@ class ModuleLoadError(Exception):
 # Шапка модуля
 # --------------------------------------------------------------------------
 def _split_list(raw: str, max_items: int = 32, max_len: int = 64) -> list[str]:
-    """'weather, forecast' → ['weather', 'forecast'] без дублей и пустых."""
     seen: set[str] = set()
     out: list[str] = []
     for part in re.split(r"[,;\s]+", (raw or "").strip()):
@@ -93,11 +119,7 @@ def _split_list(raw: str, max_items: int = 32, max_len: int = 64) -> list[str]:
 
 
 def _read_header(source: str) -> dict[str, str]:
-    """Читает шапку-комментарии до первого настоящего кода.
-
-    Комментариев нет в AST, поэтому разбираем токены. Ведущий docstring
-    пропускается. Никогда не бросает: битая шапка = пустые метаданные.
-    """
+    """Читает шапку-комментарии до первого настоящего кода."""
     meta: dict[str, str] = {}
     try:
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
@@ -111,14 +133,13 @@ def _read_header(source: str) -> dict[str, str]:
             elif tok.type in _HEADER_SKIP:
                 continue
             else:
-                break                      # начался код — шапка закончилась
+                break
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
     return meta
 
 
 def _meta_text(header: dict[str, str], key: str) -> str:
-    """Однострочное значение с обрезкой по лимиту поля."""
     value = " ".join((header.get(key) or "").split())
     return value[: META_LIMITS.get(key, 128)]
 
@@ -139,21 +160,25 @@ class ModuleRecord:
     teardown: Callable[[], Coroutine[Any, Any, None]] | None = None
     handlers: list[tuple[Handler, int]] = field(default_factory=list)
     commands: dict[str, str] = field(default_factory=dict)
-    # --- метаданные из шапки (все опциональны) ---
+    # --- метаданные из шапки ---
     title: str = ""
     author: str = ""
     version: str = ""
     description: str = ""
     tags: list[str] = field(default_factory=list)
     declared_commands: list[str] = field(default_factory=list)
+    # --- настройки (.env_modules) ---
+    settings: ModuleSettings | None = None
+    settings_declarations: dict[str, SettingDeclaration] = field(default_factory=dict)
+    # --- хуки и сеть ---
     inline_hooks: dict[str, InlineHook] = field(default_factory=dict)
     callback_hooks: dict[str, CallbackHook] = field(default_factory=dict)
-    http: ModuleHTTP | None = None    # создаётся лениво через api.http
+    http: ModuleHTTP | None = None
     group_base: int = 0
     group_idx: int = 0
     protected: bool = False
     loaded: bool = False
-    live: bool = False                # хендлеры/хуки реально опубликованы
+    live: bool = False
 
 
 class ModuleAPI:
@@ -185,11 +210,7 @@ class ModuleAPI:
 
     @property
     def http(self) -> ModuleHTTP:
-        """HTTP-клиент с прокси из PROXY_URL. Сессию закрывает загрузчик.
-
-            data = await api.http.get_json(url)
-            res  = await api.http.post_json(url, json=payload)
-        """
+        """HTTP-клиент с прокси из PROXY_URL. Сессию закрывает загрузчик."""
         if self._record.http is None:
             self._record.http = ModuleHTTP(
                 self._record.name, getattr(self._loader.config, "PROXY", None)
@@ -198,7 +219,6 @@ class ModuleAPI:
 
     @property
     def proxy_enabled(self) -> bool:
-        """Включён ли прокси. Адрес и креды модулю не выдаются."""
         return bool(getattr(self._loader.config, "PROXY", None))
 
     @property
@@ -207,7 +227,6 @@ class ModuleAPI:
 
     @property
     def helper(self) -> Any:
-        """InlineBot, если помощник запущен; иначе None."""
         return getattr(self._loader.client, "celestia_helper", None)
 
     @property
@@ -216,7 +235,6 @@ class ModuleAPI:
 
     @property
     def meta(self) -> dict[str, Any]:
-        """Метаданные своего модуля из шапки: название, версия, автор, теги."""
         r = self._record
         return {
             "name": r.name,
@@ -229,14 +247,77 @@ class ModuleAPI:
             "kind": r.kind,
         }
 
-    def env(self, key: str, default: str | None = None) -> str | None:
-        """Настройка модуля из .env: <MODULE>_<KEY> → SHARED_<KEY> → default.
+    @property
+    def settings(self) -> ModuleSettings:
+        """Снимок настроек модуля на момент загрузки (.env_modules)."""
+        if self._record.settings is None:
+            raise ModuleLoadError("contract", "снимок настроек не создан")
+        return self._record.settings
 
-        Модуль weather: api.env("API_KEY") ищет WEATHER_API_KEY, затем
-        SHARED_API_KEY. Пустое значение = «не задано». Значения снимаются
-        при старте процесса: правка .env требует перезапуска.
+    # ---------- настройки ----------
+    def env(self, key: str, default: str | None = None) -> str | None:
+        """Читает настройку из снимка модуля (.env_modules + окружение).
+
+        Модуль weather: api.env("API_KEY") ищет
+        WEATHER_API_KEY → SHARED_API_KEY → default.
+        Файл .env ядра НЕ читается.
         """
-        return self._loader.config.module_env(self._record.name, key, default)
+        if self._record.settings is None:
+            return default
+        return self._record.settings.get(key, default)
+
+    def env_declare(
+        self,
+        key: str,
+        *,
+        required: bool = False,
+        default: str | None = None,
+        help: str = "",
+    ) -> str | None:
+        """Объявляет настройку модуля и возвращает её значение.
+
+        При установке через .dlmod ядро допишет пустую заготовку в
+        .env_modules после успешной загрузки. Пользователю останется
+        вписать значение и сделать .reload <имя>.
+
+        Модуль ОБЯЗАН сам показать понятную ошибку, если значение не задано:
+        интерфейс ядра не подсказывает незаполненные настройки.
+        """
+        if self._record.settings is None:
+            return default
+
+        norm = norm_key(key)
+        if not norm or not ENV_KEY_RE.match(norm):
+            raise ModuleLoadError(
+                "contract",
+                f"недопустимое имя настройки: {key!r} "
+                f"(нужны латинские буквы, цифры и _, первый символ — буква)",
+            )
+        if norm in CORE_SETTING_KEYS:
+            raise ModuleLoadError("contract", f"настройка {key!r} принадлежит ядру")
+        if norm.startswith(SHARED_PREFIX):
+            raise ModuleLoadError("contract", f"префикс SHARED_ зарезервирован: {key!r}")
+
+        full_key = self._record.settings.prefix + norm
+
+        if full_key in self._record.settings_declarations:
+            # Повторное объявление того же ключа — не ошибка, берём первое.
+            return self._record.settings.get(norm, default)
+
+        if len(self._record.settings_declarations) >= MAX_DECLARED_SETTINGS:
+            raise ModuleLoadError(
+                "contract",
+                f"слишком много объявлений настроек (лимит {MAX_DECLARED_SETTINGS})",
+            )
+
+        self._record.settings_declarations[full_key] = SettingDeclaration(
+            key=norm,
+            full_key=full_key,
+            required=required,
+            default=default,
+            help=str(help or "").strip(),
+        )
+        return self._record.settings.get(norm, default)
 
     async def prefix(self) -> str:
         return await self.db.get_prefix()
@@ -267,7 +348,6 @@ class ModuleAPI:
                 text = message.text or message.caption
                 if not text:
                     return False
-                # get_prefix() отдаёт значение из памяти — без I/O на сообщение
                 prefix = await loader.db.get_prefix()
                 if not text.startswith(prefix):
                     return False
@@ -288,7 +368,6 @@ class ModuleAPI:
 
             flt = filters.create(dynamic_filter, name=f"CelestiaCmd_{record.name}")
             if outgoing_only:
-                # filters.me первым: дешёвая проверка отсекает чужие сообщения
                 flt = filters.me & flt
 
             async def guarded(client: Client, message: Message) -> None:
@@ -310,15 +389,8 @@ class ModuleAPI:
 
         return decorator
 
-    # ---------- inline-хуки помощника ----------
+    # ---------- inline-хуки ----------
     def on_inline(self, prefix: str, handler: InlineHook | None = None) -> Any:
-        """Регистрация inline-хука: срабатывает на запрос '<prefix>:<payload>'.
-
-        Хук — async (payload: str) -> (title, description, html, markup) | None.
-        None означает «не моё, показать стандартную панель».
-        Вызывается только для владельца. Можно использовать как декоратор
-        или передать обработчик вторым аргументом.
-        """
         key = self._loader._check_hook("inline", prefix, self._record)
         record = self._record
 
@@ -336,12 +408,6 @@ class ModuleAPI:
         return decorator
 
     def on_callback(self, prefix: str, handler: CallbackHook | None = None) -> Any:
-        """Регистрация callback-хука: кнопки с callback_data '<prefix>:...'.
-
-        Хук — async (client, query), где client — клиент ПОМЕЩНИКА (бота).
-        Проверка владельца выполняется помощником ДО вызова хука.
-        Хук обязан сам ответить на query (query.answer / edit).
-        """
         key = self._loader._check_hook("callback", prefix, self._record)
         record = self._record
 
@@ -366,7 +432,6 @@ class ModuleLoader:
         self.config = config
         self.records: dict[str, ModuleRecord] = {}
 
-        # Реестры хуков помощника: InlineBot берёт эти же словари по ссылке.
         self.inline_hooks: dict[str, InlineHook] = {}
         self.callback_hooks: dict[str, CallbackHook] = {}
         self._hook_owners: dict[tuple[str, str], str] = {}
@@ -384,7 +449,6 @@ class ModuleLoader:
 
     # ---------- кэши ----------
     def invalidate_caches(self) -> None:
-        """Сброс кэша диска и снимка. Вызывается при любой мутации."""
         self._discover_cache = None
         self._discover_ts = 0.0
         self._snapshot_cache = None
@@ -468,7 +532,6 @@ class ModuleLoader:
 
     # ---------- ресурсы модуля ----------
     async def _close_http(self, record: ModuleRecord) -> None:
-        """Закрывает HTTP-сессию модуля. Без этого — Unclosed client session."""
         http = record.http
         record.http = None
         if http is None:
@@ -477,6 +540,52 @@ class ModuleLoader:
             await http.aclose()
         except Exception as exc:  # noqa: BLE001
             log_event("WARNING", f"{record.name}: закрытие HTTP: {exc}", source="loader")
+
+    # ---------- настройки: запись заготовок ----------
+    def _write_settings_template(self, record: ModuleRecord) -> None:
+        """Дописывает отсутствующие ключи в .env_modules.
+
+        Только при установке через .dlmod, после успешной загрузки.
+        Дописывание в конец: существующие строки, комментарии и разделы
+        не трогаем. Ошибка записи не отменяет установку.
+        """
+        if not record.settings_declarations:
+            return
+
+        path = self.config.MODULES_ENV_PATH
+        try:
+            existing_keys = set(read_module_env_file(path).keys())
+        except Exception:  # noqa: BLE001
+            existing_keys = set()
+
+        lines: list[str] = []
+        added = 0
+        for decl in record.settings_declarations.values():
+            if decl.full_key in existing_keys:
+                continue
+            if decl.help:
+                lines.append(f"# {decl.help}")
+            value = decl.default if decl.default is not None else ""
+            lines.append(f"{decl.full_key}={value}")
+            lines.append("")
+            added += 1
+
+        if not lines:
+            return
+
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+                if lines[-1] != "":
+                    f.write("\n")
+            log_event("INFO",
+                      f"Настройки {record.name}: дописано заготовок: {added}",
+                      source="loader")
+        except OSError as exc:
+            log_event("WARNING",
+                      f"Настройки {record.name}: не удалось записать .env_modules: {exc}",
+                      source="loader")
 
     # ---------- обнаружение ----------
     def discover(self) -> list[tuple[str, Path]]:
@@ -525,11 +634,15 @@ class ModuleLoader:
         await self.push_state()
         return loaded
 
-    async def load_file(self, path: Path, kind: str | None = None) -> ModuleRecord:
+    async def load_file(
+        self, path: Path, kind: str | None = None, *, install: bool = False,
+    ) -> ModuleRecord:
         async with self._critical("load_file"):
-            return await self._load_file_locked(path, kind)
+            return await self._load_file_locked(path, kind, install=install)
 
-    async def _load_file_locked(self, path: Path, kind: str | None) -> ModuleRecord:
+    async def _load_file_locked(
+        self, path: Path, kind: str | None, *, install: bool = False,
+    ) -> ModuleRecord:
         path = Path(path)
         if not path.is_file():
             raise ModuleLoadError("lookup", f"файл не найден: {path}")
@@ -595,7 +708,10 @@ class ModuleLoader:
             sys.modules.pop(mod_name, None)
             raise ModuleLoadError("contract", "teardown должен быть async без аргументов")
 
-        # --- staging: хендлеры и хуки копятся в записи, но ещё не опубликованы ---
+        # --- снимок настроек ДО setup(): модуль читает их сразу ---
+        file_values = read_module_env_file(self.config.MODULES_ENV_PATH)
+        settings = build_module_settings(self.config.env_prefix(name), file_values)
+
         record = ModuleRecord(
             name=name,
             kind=kind,
@@ -611,6 +727,7 @@ class ModuleLoader:
             tags=[t.lower() for t in _split_list(header.get("tags", ""), MAX_TAGS, TAG_MAX_LEN)],
             declared_commands=_split_list(
                 header.get("declared_commands", ""), MAX_DECLARED_COMMANDS, 64),
+            settings=settings,
         )
         api = ModuleAPI(self, record)
         try:
@@ -628,7 +745,7 @@ class ModuleLoader:
             sys.modules.pop(mod_name, None)
             raise ModuleLoadError("setup", f"{type(exc).__name__}: {exc}") from exc
 
-        # --- точка невозврата: старый модуль трогаем только после успеха нового ---
+        # --- точка невозврата: старый модуль трогаем только после успеха ---
         if existing is not None:
             await self._unload_locked(name, keep_state=True)
 
@@ -643,6 +760,11 @@ class ModuleLoader:
         self.invalidate_caches()
         self._warn_command_conflicts(record)
         self._warn_header_mismatch(record)
+
+        # Заготовки настроек — только при установке, после успешной загрузки.
+        if install:
+            self._write_settings_template(record)
+
         version_part = f" v{record.version}" if record.version else ""
         log_event("INFO", f"Модуль загружен: {name}{version_part} ({kind})", source="loader")
         return record
@@ -661,7 +783,6 @@ class ModuleLoader:
                     )
 
     def _warn_header_mismatch(self, record: ModuleRecord) -> None:
-        """Шапка врёт про команды — предупреждаем, но не блокируем загрузку."""
         if not record.declared_commands:
             return
         registered = {c.lower() for c in record.commands}
@@ -687,6 +808,7 @@ class ModuleLoader:
         record.handlers.clear()
         record.inline_hooks.clear()
         record.callback_hooks.clear()
+        record.settings_declarations.clear()
         record.live = False
         if record.teardown is not None:
             try:
@@ -697,7 +819,6 @@ class ModuleLoader:
             except Exception as exc:  # noqa: BLE001
                 log_event("WARNING", f"{record.name}: teardown: {exc}", source="loader")
                 log_event("DEBUG", traceback.format_exc(), source="loader")
-        # HTTP закрываем ПОСЛЕ teardown: он ещё может дописать запрос.
         await self._close_http(record)
 
     def _detach(self, record: ModuleRecord) -> None:
@@ -729,10 +850,6 @@ class ModuleLoader:
         return was_loaded
 
     async def forget(self, name: str) -> None:
-        """Снимает модуль с учёта полностью (после удаления файла).
-
-        Если модуль уже выгружен — teardown повторно НЕ вызывается.
-        """
         async with self._critical("forget"):
             record = self.records.pop(name, None)
             if record is not None:
@@ -759,6 +876,8 @@ class ModuleLoader:
                     kind, path = found
 
                 was_enabled = await self.db.is_module_enabled(name)
+                # .reload перечитывает .env_modules свежим: правка значений
+                # подхватывается без перезапуска ядра. Заготовки НЕ дописываем.
                 rec = await self._load_file_locked(path, kind)
                 if not was_enabled:
                     await self._unload_locked(name, keep_state=True)
@@ -817,7 +936,6 @@ class ModuleLoader:
 
     @staticmethod
     def _copy_view(m: dict[str, Any]) -> dict[str, Any]:
-        """Наружу отдаём копии: модуль не должен испортить кэш ядра."""
         return dict(
             m,
             commands=list(m["commands"]),
@@ -826,7 +944,6 @@ class ModuleLoader:
         )
 
     def snapshot(self) -> list[dict[str, Any]]:
-        """Снимок для бота/веба. Кэшируется; наружу отдаются копии."""
         if self._snapshot_cache is not None:
             return [self._copy_view(m) for m in self._snapshot_cache]
 
